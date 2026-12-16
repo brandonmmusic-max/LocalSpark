@@ -171,12 +171,12 @@ def render_architecture() -> None:
         </div>
         <div class="cmp">
           <h3>Stock DSpark (1214) <span class="pill amber">Baseline</span></h3>
-          <p>Runs an unmodified MTP draft layer + Markov transition head to propose a flat linear chain without multi-layer target feature tapping or tree-specific SM120 fusions.</p>
+          <p>Runs an unmodified MTP draft layer + Markov transition head to propose a flat linear chain without global KV cross-attention or tree-specific SM120 fusions.</p>
           <div class="tag-row"><span class="chip">Frozen MTP Head</span><span class="chip">Linear Chain</span><span class="chip">No GlobalKVTap</span></div>
         </div>
         <div class="cmp highlight">
           <h3>LocalSpark (Original) <span class="pill">SM120 TP4 Winner</span></h3>
-          <p>Fuses GlobalKVTap multi-layer target hidden states into an online-distilled MTP backbone + 16-node depth-8 Markov-coupled LiteTree + 9 custom SM120 Blackwell CUDA/Triton fusions.</p>
+          <p>Adds a read-only 16-head GlobalKVTap cross-attention bridge into layer-20 global KV (via layer-36 top-512 sparse indices) + online-distilled MTP + 16-node Markov-fused LiteTree + 9 SM120 fusions.</p>
           <div class="tag-row"><span class="chip">GlobalKVTap O-Up</span><span class="chip">Markov-Fused Tree</span><span class="chip">SM120 DSMEM PDL</span></div>
         </div>
       </div>
@@ -214,11 +214,11 @@ def render_architecture() -> None:
 
           <rect x="290" y="16" width="230" height="202" rx="14" fill="url(#gTeal)" stroke="#34d399" stroke-width="1.8"/>
           <text x="306" y="44" fill="#6ee7b7" font-size="13" font-weight="800" letter-spacing="0.04em">2. GLOBALKVTAP BRIDGE</text>
-          <text x="306" y="66" fill="#f1f5f9" font-size="12.5" font-weight="600">Multi-Layer Feature Tap</text>
-          <text x="306" y="90" fill="#cbd5e1" font-size="11.5">• Fused inside O-up epilogue</text>
-          <text x="306" y="110" fill="#cbd5e1" font-size="11.5">• Gathered KV-index scatter</text>
-          <text x="306" y="130" fill="#cbd5e1" font-size="11.5">• Zero extra memory roundtrip</text>
-          <text x="306" y="150" fill="#cbd5e1" font-size="11.5">• Distilled on 150M-tok mix</text>
+          <text x="306" y="66" fill="#f1f5f9" font-size="12.2" font-weight="600">L20 Global KV Cross-Attn</text>
+          <text x="306" y="90" fill="#cbd5e1" font-size="11.3">• 16-head, rank-256 in mtp.2</text>
+          <text x="306" y="110" fill="#cbd5e1" font-size="11.3">• Reads L20 KV via L36 top-512</text>
+          <text x="306" y="130" fill="#cbd5e1" font-size="11.3">• 0 KV VRAM · 0 TP AllReduce</text>
+          <text x="306" y="150" fill="#cbd5e1" font-size="11.3">• Zero-init o_up (0 → 0.5375)</text>
           <rect x="304" y="168" width="202" height="32" rx="8" fill="rgba(52,211,153,0.16)" stroke="rgba(52,211,153,0.42)"/>
           <text x="405" y="188" text-anchor="middle" fill="#a7f3d0" font-size="10.4" font-weight="700" font-family="monospace">_global_kv_tap_o_up_epilogue</text>
 

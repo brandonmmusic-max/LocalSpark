@@ -28,6 +28,6 @@ Rollouts are generated directly from frozen `DeepSeek-V4.1-Flash-1214` using `tr
 ## Speculator Training Configuration
 
 - **Hardware topology:** 8x NVIDIA B300 SXM (`DP=4 x TP=2`, peak `193.66 GiB/GPU`).
-- **MTP + GlobalKVTap optimization:** 400 optimizer steps (`44.4 min` wall time), `512` sequence units/step, block length `8`, single-pass target feature tapping (`global_kv_tap=true`), joint Markov-coupled expected-length and cross-entropy loss (`markov_coupled_loss=true`, `markov_coupled_lattice=true`), cosine learning rate schedule peaking at `5e-5` down to `0`.
+- **MTP + GlobalKVTap optimization:** 400 optimizer steps (`44.4 min` wall time), `512` sequence units/step, block length `8`, read-only 16-head (`rank=256`) cross-attention into target layer 20's frozen compressed global KV cache via layer 36's top-512 sparse DSA indices (`global_kv_tap=true`, zero-initialized `o_up`), joint Markov-coupled expected-length and cross-entropy loss (`markov_coupled_loss=true`, `markov_coupled_lattice=true`), cosine learning rate schedule peaking at `5e-5` down to `0`.
 - **MTP merge fidelity:** 13 MTP modules merged into FP8-E8M0 + BF16 heads + GlobalKVTap weights (`max forward rel err = 0.00713`, verified SHA-256 `db645bf9c89dfd7c`).
 - **LiteTree optimization:** 16-node, depth-8 Markov-fused LiteTree head (`litetree_nodes=16`, `litetree_depth=8`, `litetree_fuse_dspark_markov=true`, 17 exported tensors), selecting the peak validation checkpoint at epoch 6 (`val AL = 3.8920` vs `3.7159` stock DSpark baseline, `+0.1761` tokens/step).

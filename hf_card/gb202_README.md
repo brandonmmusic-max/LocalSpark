@@ -20,7 +20,7 @@ tags:
 
 Run this prepared **Hyperflare (Flare)** runtime package on **four NVIDIA SM120 GPUs with 96 GiB VRAM each** (`gb202`). It supports **64 concurrent requests**, **seven MTP draft tokens per round** with adaptive packed verification (`W=1..8`), text and image input (`image-concurrency 4`), and a **1,048,576-token per-request context limit**. Serving uses Flare's native Rust runtime without Python or runtime compilation.
 
-Routed MXFP4 expert weights preserve their exact E8M0 block scales in Local Inference Lab's lossless CSF encoding (`row-base-offset1-u24-exceptions/1`), Sparse-MLA executes in BF16 compute with FP8 KV cache compression (`76.61 GiB/GPU` loaded, `21,175,296` pooled KV cache tokens), the LocalSpark MTP + GlobalKVTap draft head uses NVFP4 with FP8-E8M0 merged weights, and the Markov + 16-node depth-8 LiteTree head runs in FP8 with vocabulary-parallel exact sampling.
+Routed MXFP4 expert weights preserve their exact E8M0 block scales in Local Inference Lab's lossless CSF encoding (`row-base-offset1-u24-exceptions/1`), Sparse-MLA executes in BF16 compute with FP8 KV cache compression (`76.57 GiB/GPU` loaded at `budget=128`, `21,226,368` pooled KV cache tokens), the LocalSpark MTP + GlobalKVTap draft head (read-only 16-head `rank=256` cross-attention into target layer 20's frozen compressed global KV cache via layer 36's top-512 sparse indices, adding zero KV VRAM and zero TP AllReduce) uses NVFP4 with FP8-E8M0 merged weights, and the Markov + 16-node depth-8 LiteTree head runs in FP8 with vocabulary-parallel exact sampling.
 
 ## Hardware & Host Requirements
 

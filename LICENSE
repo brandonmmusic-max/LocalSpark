@@ -1,0 +1,27 @@
+Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+
+Copyright 2026 Brandon M. Music / Local Inference Lab
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+---
+
+Upstream components referenced or patched by this repository remain under
+their respective licenses:
+- DeepSeek-V4.1-Flash-1214 weights and architecture: MIT License (DeepSeek AI)
+- NVLabs SoloSpec reference code: MIT License (NVIDIA Corporation)
+- Hyperflare (NVIDIA/hyperflare-inference), hyperflare-recipes, and FlashInfer/b12x: Apache-2.0
+- NVIDIA Nemotron prompt datasets: upstream NVIDIA Open Data / CC-BY licenses
+See NOTICE and CREDITS.md for complete attributions.

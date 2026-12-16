@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.safetensors
+*.bin
+*.pt
+*.cubin
+*.o
+*.so
+artifacts/
+models/
+*.log
+.DS_Store

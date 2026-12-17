@@ -1,4 +1,16 @@
-# Upstream base commits for unified patches in kernels/patches/
+# Upstream base commits for kernels/patches/
+
+## Flare v0.7.5 Rebase & Wave-1B SM120 Clusters (current)
+flashinfer:         https://github.com/local-inference-lab/flashinfer @ 2a609f33da9d1704204503b8eb5a30cceb9d9133
+hyperflare-recipes: https://github.com/local-inference-lab/hyperflare-recipes @ ba5776820a0dca643d7e05670f39bd5b9db4b3a6
+wave1-upstream-prs: FI#571 (FusedRouterTopK SM120 DSMEM), FI#572 (CSF direct_routes SM120)
+wave1b-fork-base:   https://github.com/jcartu/flashinfer (main @ 2a609f33da9d1704204503b8eb5a30cceb9d9133)
+  - b12x-sm120-mhc-split-lagged-mxfp8 @ 31f67d14c34b16a3eaeb63a42dc1df00e2f6eab7
+  - b12x-sm120-gemm-quant-streamk     @ b773784b698d155cc5c54467543728d6da5fbc88
+  - b12x-sm120-mla-dsa-r64            @ 1b089a19fa2896363c7c7502c83b971824205eb8
+  - b12x-sm120-w4a8-moe-tuning        @ 4c0df7fea2dc9aa991227a7f8450637de1dc499e
+
+## Legacy Pre-v0.7.5 Monolithic Patches (archived)
 flashinfer:         https://github.com/local-inference-lab/flashinfer @ 9c1dd0ac88f26a2f74b3438ecb57a5540439ac6f
 hyperflare-recipes: https://github.com/local-inference-lab/hyperflare-recipes @ 58c86ad8f931b2b603a00323cc8a009b7f67c981
 solospec-reference: https://github.com/NVlabs/SoloSpec @ 054ba23889a14c2757ccd1f12d75d0833759fdb0

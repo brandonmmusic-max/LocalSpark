@@ -1,0 +1,1335 @@
+From 74d545d808d919572d67a3fb377ea597b1c2febd Mon Sep 17 00:00:00 2001
+From: Brandon M. Music <266531604+brandonmmusic-max@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:56:15 +0000
+Subject: [PATCH] perf(b12x/moe): tune compact decode and materialized W4A8
+ prefill on SM120
+
+Single-stage N64 FC1 improved warm latency at M=1 on RTX 5090 but
+raised cold latency at M=16 from 369.5 to 381.5 us. Use N64 with one
+copy group and one stage through eight tokens for compact SiLU micro.
+Keep N128 with two groups and two stages above eight tokens and let
+the autotuner race both configurations.
+
+Extend the four-CTA split-K window. Select grouped M128 by routing
+density while retaining the BF16 external-plan and scale expansion
+constraints. Advertise grouped prequantized input within prepared
+SM120 capacity up to 512 tokens.
+
+Race eight P1/P2 strip schedules on wide CSF prefill. Use bits 49 to 51
+so prepared and replayed launches retain weight packing, router counts,
+split PDL, packed M32 and NRV2. Keep the broader scale and grid search
+in audit.
+
+CPU tests cover the default and both candidates across the eight-token
+boundary, compile identities and policy round trips.
+
+Co-authored-by: Joshua Cartu <130121025+jcartu@users.noreply.github.com>
+Signed-off-by: Joshua Cartu <130121025+jcartu@users.noreply.github.com>
+---
+ .../moe/_shared/kernels/w4a8_compact_micro.py |  10 +-
+ .../b12x/moe/_shared/kernels/w4a8_phase1.py   |   6 +-
+ .../experimental/b12x/moe/fused_moe/README.md |  30 +++--
+ .../b12x/moe/fused_moe/_binding_ops.py        |  11 +-
+ .../experimental/b12x/moe/fused_moe/_impl.py  | 113 +++++++++++------
+ .../b12x/moe/fused_moe/_preparation.py        |  40 +++---
+ .../b12x/moe/fused_moe/_tuning.py             | 117 ++++++++++++++++--
+ .../moe/test_compact_w4a8_backend_race.py     |  49 +++++++-
+ .../b12x/moe/test_dynamic_kernel_fc1_shape.py |  41 ++++++
+ .../moe/test_dynamic_w4a8_mxfp8_prequant.py   |  32 +++++
+ .../b12x/moe/test_nvfp4_csf_dispatch.py       |   3 +-
+ .../moe/test_sm121_w4a8_mx_m128_defaults.py   |  11 +-
+ .../moe/test_sm121_w4a8_mx_noncsf_defaults.py |   6 +-
+ .../moe/test_w4a8_compact_dynamic_splitk.py   |  30 +++++
+ .../b12x/moe/test_w4a8_prefill_m128.py        |  27 ++--
+ .../moe/test_w4a8_prefill_optimizations.py    | 115 +++++++++++++++++
+ .../b12x/moe/test_w4a8_prefill_wave315.py     |   4 +
+ .../preparation/test_compact_moe_geometry.py  |  17 +--
+ 18 files changed, 547 insertions(+), 115 deletions(-)
+
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_micro.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_micro.py
+index d25050c76..16e5dd02c 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_micro.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_micro.py
+@@ -183,6 +183,7 @@ class _DirectW4A8CompactLaunch:
+         use_pdl: bool = False,
+         fc1_split_k: bool = True,
+         sm_count: int | None = None,
++        sm_version: int | None = None,
+         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     ):
+         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
+@@ -258,9 +259,11 @@ class _DirectW4A8CompactLaunch:
+                     4 if (fc1_tile_n == 64 or fc1_pipeline_stages == 1) else 2
+                 )
+                 split_k_target_tasks = self.sm_count * fc1_min_blocks
+-                # Cap base tasks at split_k_target_tasks // 4 to stay in the
+-                # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
++                # Four resident CTAs can use two K slices through 1.5 base
++                # tasks per SM. Keep the quarter-wave limit on other paths.
+                 split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
++                if sm_version == 120 and fc1_min_blocks == 4:
++                    split_k_max_base_tasks = split_k_target_tasks * 3 // 8
+                 max_split_base_tasks = min(max_base_tasks, split_k_max_base_tasks)
+             else:
+                 max_split_slots = 0
+@@ -613,6 +616,7 @@ def _compiled_direct_w4a8_compact_cached(
+         use_pdl=use_pdl,
+         fc1_split_k=fc1_split_k,
+         sm_count=sm_count,
++        sm_version=get_sm_version(device_index),
+         weight_pack=resolved_pack,
+     )
+     ids_type = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
+@@ -674,7 +678,7 @@ def _compiled_direct_w4a8_compact_cached(
+         current_cuda_stream(),
+         compile_spec=KernelCompileSpec.from_key(
+             "moe.w4a8.compact_micro",
+-            52,
++            53,
+             (
+                 max_tokens,
+                 num_topk,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase1.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase1.py
+index 760db525c..b5527be49 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase1.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_phase1.py
+@@ -101,7 +101,7 @@ from b12x.moe._shared.trellis_codebooks import (
+ )
+ 
+ 
+-_W4A8_P1_VALID_GROUP_N = (4, 6, 12)
++_W4A8_P1_VALID_GROUP_N = (4, 6, 9, 12)
+ _W4A8_P1_DEFAULT_GROUP_N = 12
+ _W4A8_K128_BID_VALID_MIN_M = (16, 32, 48, 64, 80, 96, 112, 128)
+ _W4A8_K128_BID_DEFAULT_MIN_M = 16
+@@ -5701,8 +5701,8 @@ class W4A8MaterializedPhase1Kernel:
+             output_tile = Int32(0)
+             source_half = Int32(0)
+             if cutlass.const_expr(self.fast_m128_src):
+-                # Strip N64 output tiles in even groups (default p1_group_n=12;
+-                # valid values {4, 6, 12}) so paired u16 scale halves never split across strips.
++                # Each N64 tile stores its own u16 scale half. A strip may
++                # end between halves, so nine tiles can cover I=576 exactly.
+                 group_n = Int32(self.p1_group_n)
+                 full_strips = output_tiles // group_n
+                 strip_tasks = total_source_halves * group_n
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/README.md b/flashinfer/experimental/b12x/moe/fused_moe/README.md
+index 33f3e671f..63e3250c2 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/README.md
++++ b/flashinfer/experimental/b12x/moe/fused_moe/README.md
+@@ -148,11 +148,10 @@ M16/M32 inline candidates at routing densities above one tile per expert are
+ searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
+ Resident-grid caps race a power-of-two ladder plus half, three-quarter,
+ seven-eighth and full rungs up to the cooperative residency bound. The
+-default effort omits caps below a quarter of the SMs, and on the compact W4A8
+-path it races the micro kernel only up to 16 tokens and the dynamic kernel only
+-from 8 tokens; the audit races every rung and both kernels. `off` selects the
+-heuristic configuration. Effort is captured in the tuning query and does not affect
+-compiled program identities. Compact MXFP4 W4A8
++default effort omits caps below a quarter of the SMs. On SM120 it skips
++compact W4A8 micro above 192 tokens. Audit retains legal capped micro grids.
++`off` selects the heuristic configuration. Effort is captured in the tuning
++query and does not affect compiled program identities. Compact MXFP4 W4A8
+ retains reconstructed K128 scale words across both K64 pipeline steps.
+ 
+ Packed FP4 W4A16 execution searches FC1/FC2 tile pairs, route-block sizes,
+@@ -162,9 +161,24 @@ queries retain the launch search of each constituent precision, including
+ W4A8 resident-grid caps. Benchmark callbacks must time the complete routed
+ operation, including activation conversion and output reduction.
+ 
+-Eligible compact N64 MXFP4 shards offer direct-route micro kernels through
+-16 tokens and grouped M16 or M64 compute. M64 FC1 uses M32 arithmetic when a
+-source tile has at most 32 live rows, while retaining its prepared M64 storage
++On SM120, untuned compact SiLU micro uses N64 FC1 with one copy group and
++one pipeline stage through 8 tokens. Larger micro batches use N128 with two
++copy groups and two stages. The autotuner races both configurations. The
++untuned micro limit remains 64 tokens and at most 1024 routed pairs. Above
++128 tokens, eligible unpinned compact SiLU and SiTU plans use grouped M128
++from eight routed rows per expert, otherwise M16. Explicit BF16 external
++routing still requires M16. A grouped dynamic plan prepared for MXFP8 on
++SM120 advertises prequantized input through 512 tokens, within its capacity.
++
++Eligible SM120 materialized M128 plans can tune the width of each phase's
++output strip. `w4a8_p1_group_n` accepts `None` (12 tiles) or 9;
++`w4a8_p2_group_n` accepts `None` (8 tiles), 4, 10 or 20. The automatic
++search races these widths on CSF prefill from 3072 tokens when the default
++is M128. Audit also compares expanded and asymmetric scales and, with
++prequantized Triton routing, a grid capped at the available SM count.
++
++M64 FC1 uses M32 arithmetic when a source tile has at most 32 live rows,
++while retaining its prepared M64 storage
+ and launch capacity. Four-lane groups quantize each activated K32 block with
+ the same BF16 boundary and MXFP8 scale calculation.
+ 
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_binding_ops.py b/flashinfer/experimental/b12x/moe/fused_moe/_binding_ops.py
+index a8adad38c..ab5d89fb0 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_binding_ops.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_binding_ops.py
+@@ -514,8 +514,15 @@ def supports_prequant_mxfp8(plan, tokens: int) -> bool:
+         getattr(variant.config, "backend", None) == "dynamic"
+         and getattr(variant.scratch.caps, "prequantized_input", False)
+         and getattr(variant.config, "dynamic_route_mode", None) != "direct"
+-        and 0 < tokens <= 128
+-        and tokens <= int(variant.scratch.caps.max_tokens)
++        and 0 < tokens <= min(512, int(variant.scratch.caps.max_tokens))
++        and (
++            tokens <= 128
++            or (
++                variant.config.dynamic_route_mode == "grouped"
++                and prepared.device.identity is not None
++                and prepared.device.identity.compute_capability == (12, 0)
++            )
++        )
+     )
+ 
+ 
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+index e9549b31b..b458d06c3 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+@@ -133,8 +133,12 @@ from ._tuning import (
+     MoeDecodeConfig,
+     MoeDecodeQuery,
+     _NRV2_M1_DIRECT_SHAPES,
++    _W4A8_P1_GROUPS,
++    _W4A8_P2_GROUPS,
++    _compact_n64_external_route_plan_requires_m16,
+     _nrv2_staged_prefill_geometry,
+     _nrv2_staged_prefill_tokens,
++    _sm120_w4a8_m128_eligible,
+ )
+ 
+ logger = logging.getLogger(__name__)
+@@ -4832,33 +4836,15 @@ def _heuristic_moe_decode_config(
+             and query.controls.get("dynamic_w4a8_share_input") is not False
+         )
+         if compact_n64_pipeline:
+-            # Larger compact launches use the split-materialized M16 kernels
+-            # through 128 tokens (including pre-quantized MXFP8 inputs). Wider
+-            # pre-quantized prefill batches use dense shared-input repacked
+-            # routing: M64 for moderate prefill densities and M128 (with exact
+-            # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
+-            # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
+-            # expert occupancy reaches >= 16 routed rows/expert for both BF16
+-            # and pre-quantized MXFP8 inputs, unless an explicit external route
+-            # plan request on BF16 input requires M16.
+-            keep_compact_m16_external_route_plan = bool(
+-                not query.prequantized_input
+-                and query.controls.get("dynamic_external_route_plan")
+-                and _dynamic_external_route_plan_supported(
+-                    quant_mode=query.quant_mode,
+-                    activation=query.activation,
+-                    routed_rows=query.routed_rows,
+-                    planned_tile_m=16,
+-                    dynamic_route_mode="grouped",
+-                    deterministic_output=bool(query.deterministic_output),
+-                    w4a8_n64_repacked=True,
+-                    prequantized_input=False,
+-                    work_source=query.controls.get("dynamic_work_source"),
++            # M128 narrows the live rows in each expert tile. For sparse
++            # compact batches, keep M16 rather than padding the input to M64.
++            if query.num_tokens > 128 and _sm120_w4a8_m128_eligible(query, device):
++                dynamic_tile_m = (
++                    128 if query.routed_rows >= 8 * query.num_experts else 16
+                 )
+-            )
+-            if (
++            elif (
+                 sm121_w4a8_mx_m128_eligible
+-                and not keep_compact_m16_external_route_plan
++                and not _compact_n64_external_route_plan_requires_m16(query)
+                 and query.num_tokens > 128
+                 and query.routed_rows >= 16 * query.num_experts
+             ):
+@@ -4971,23 +4957,28 @@ def _heuristic_moe_decode_config(
+         route_planner = "triton"
+     max_active_clusters = None
+     micro_fc1_tile_n = 128
++    micro_fc1_stages = 2
+     if (
+         backend == "micro"
+-        and capability == (12, 1)
+         and query.quant_mode == "w4a8_mx"
+         and query.source_format == "fp4_e8m0_k32"
+         and query.intermediate_size % 128 == 64
+     ):
+-        max_active_clusters = (
+-            12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
+-        )
+-        if device is not None and device.sm_count > 0:
+-            max_active_clusters = min(max_active_clusters, device.sm_count)
+-        micro_fc1_tile_n = (
+-            64
+-            if (query.num_tokens >= 4 and query.intermediate_size % 128 == 64)
+-            else 128
+-        )
++        if capability == (12, 1):
++            max_active_clusters = (
++                12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
++            )
++            if device is not None:
++                max_active_clusters = min(max_active_clusters, device.sm_count)
++            micro_fc1_tile_n = 64 if query.num_tokens >= 4 else 128
++        elif (
++            capability == (12, 0)
++            and query.activation == "silu"
++            and query.num_tokens <= 8
++        ):
++            # Single-stage N64 helps at M=1 but regresses at M=16 on RTX 5090.
++            micro_fc1_tile_n = 64
++            micro_fc1_stages = 1
+     return MoeDecodeConfig(
+         backend=backend,
+         route_planner=route_planner,
+@@ -4996,6 +4987,8 @@ def _heuristic_moe_decode_config(
+         dynamic_route_mode=dynamic_route_mode,
+         w4a16_route_mode=None,
+         micro_fc1_tile_n=micro_fc1_tile_n,
++        micro_fc1_max_copy_groups=micro_fc1_stages,
++        micro_fc1_pipeline_stages=micro_fc1_stages,
+     )
+ 
+ 
+@@ -15639,6 +15632,8 @@ def _get_dynamic_kernel(
+     skip_zero_scatter: bool = False,
+     split_phase_pdl: bool = False,
+     packed_m32: bool = False,
++    w4a8_p1_group_n: int | None = None,
++    w4a8_p2_group_n: int | None = None,
+     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+     device: int | torch.device | str | None = None,
+ ):
+@@ -15811,8 +15806,16 @@ def _get_dynamic_kernel(
+     )
+     w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
+     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
+-    w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
+-    w4a8_p2_group_n_val = 8
++    if (w4a8_p1_group_n is not None or w4a8_p2_group_n is not None) and not (
++        w4a8_m128_fast and not w4a8_packed_m32 and quant_mode == "w4a8_mx"
++    ):
++        raise ValueError("W4A8 strip widths require materialized M128 execution")
++    w4a8_p1_group_n_val = (
++        w4a8_p1_group_n
++        if w4a8_p1_group_n is not None
++        else (12 if w4a8_m128_fast else 4)
++    )
++    w4a8_p2_group_n_val = w4a8_p2_group_n if w4a8_p2_group_n is not None else 8
+     w4a8_pdl_split = bool(
+         w4a8_m128_fast
+         and external_route_plan
+@@ -15900,6 +15903,11 @@ def _get_dynamic_kernel(
+             if w4a8_p1_group_n_val != 4
+             else ()
+         ),
++        *(
++            (("w4a8_p2_group_n", w4a8_p2_group_n_val),)
++            if w4a8_p2_group_n_val != 8
++            else ()
++        ),
+         *(("w4a8_packed_m32",) if w4a8_packed_m32 else ()),
+         *(("w4a8_pdl",) if w4a8_pdl else ()),
+         *(("w4a8_pdl_split",) if w4a8_pdl_split else ()),
+@@ -16451,6 +16459,8 @@ def _launch_dynamic_flat(
+     precomputed_cta_counts: bool = False,
+     split_phase_pdl: bool = False,
+     packed_m32: bool = False,
++    w4a8_p1_group_n: int | None = None,
++    w4a8_p2_group_n: int | None = None,
+     trellis_codebook: str = LUT_E4M3,
+     trellis_exact_hadamard: bool = False,
+     trellis_fp32_boundary: bool = False,
+@@ -16803,6 +16813,8 @@ def _launch_dynamic_flat(
+         skip_zero_scatter=bool(skip_zero_scatter),
+         split_phase_pdl=bool(split_phase_pdl),
+         packed_m32=bool(packed_m32),
++        w4a8_p1_group_n=w4a8_p1_group_n,
++        w4a8_p2_group_n=w4a8_p2_group_n,
+         device=a.device,
+         w4a8_weight_pack=resolved_w4a8_weight_pack,
+     )
+@@ -17110,7 +17122,8 @@ _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
+ # (0 = fused, 1 = frontend+FC1, 2 = FC2); bit 45 signals precomputed per-CTA
+ # router histograms in materialized_intermediate; bit 46 selects split-phase
+ # consumer/producer PDL; bit 47 selects compact packed-M32 W4A8; bit 48 selects
+-# opt-in canonical_presplit W4A8 weight pack (0 = standard); bit 52 selects
++# opt-in canonical_presplit W4A8 weight pack (0 = standard); bit 49 and bits
++# 50..51 index the W4A8 P1 and P2 strip widths respectively; bit 52 selects
+ # per-expert NRV2 scale rescaling; bits 53..60 encode reserve_sms (0..255);
+ # bit 61 selects prequantized input; bit 62 selects FC1 budget three. The signed
+ # high bit selects unweighted route output storage.
+@@ -17122,6 +17135,8 @@ _DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT = 1 << 45
+ _DYNAMIC_SPLIT_PHASE_PDL_BIT = 1 << 46
+ _DYNAMIC_PACKED_M32_BIT = 1 << 47
+ _DYNAMIC_W4A8_CANONICAL_PRESPLIT_BIT = 1 << 48
++_DYNAMIC_W4A8_P1_GROUP_SHIFT = 49
++_DYNAMIC_W4A8_P2_GROUP_SHIFT = 50
+ _DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
+ _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT = 52
+ _DYNAMIC_NRV2_RESCALE_SCALES_BIT = 1 << _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT
+@@ -17153,6 +17168,8 @@ def _encode_dynamic_launch_policy(
+     precomputed_cta_counts: bool = False,
+     split_phase_pdl: bool = False,
+     packed_m32: bool = False,
++    w4a8_p1_group_n: int | None = None,
++    w4a8_p2_group_n: int | None = None,
+     trellis_exact_hadamard: bool = False,
+     trellis_fp32_boundary: bool = False,
+     trellis_procedural_npk: bool = False,
+@@ -17205,6 +17222,8 @@ def _encode_dynamic_launch_policy(
+         | (_DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT if precomputed_cta_counts else 0)
+         | (_DYNAMIC_SPLIT_PHASE_PDL_BIT if split_phase_pdl else 0)
+         | (_DYNAMIC_PACKED_M32_BIT if packed_m32 else 0)
++        | (_W4A8_P1_GROUPS.index(w4a8_p1_group_n) << _DYNAMIC_W4A8_P1_GROUP_SHIFT)
++        | (_W4A8_P2_GROUPS.index(w4a8_p2_group_n) << _DYNAMIC_W4A8_P2_GROUP_SHIFT)
+         | (_DYNAMIC_NRV2_RESCALE_SCALES_BIT if nrv2_rescale_scales else 0)
+         | (
+             _DYNAMIC_W4A8_CANONICAL_PRESPLIT_BIT
+@@ -17269,6 +17288,13 @@ def _decode_dynamic_packed_m32(value: int) -> bool:
+     return bool(int(value) & _DYNAMIC_PACKED_M32_BIT)
+ 
+ 
++def _decode_dynamic_w4a8_group_n(value: int) -> tuple[int | None, int | None]:
++    return (
++        _W4A8_P1_GROUPS[(value >> _DYNAMIC_W4A8_P1_GROUP_SHIFT) & 1],
++        _W4A8_P2_GROUPS[(value >> _DYNAMIC_W4A8_P2_GROUP_SHIFT) & 3],
++    )
++
++
+ def _decode_dynamic_w4a8_weight_pack(value: int) -> str:
+     return (
+         W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+@@ -17391,6 +17417,7 @@ def _tp_moe_dynamic_launch_op(
+         trellis_procedural_npk,
+         trellis_pre_quantized_a,
+     ) = _decode_dynamic_trellis_policy(launch_policy)
++    p1_group_n, p2_group_n = _decode_dynamic_w4a8_group_n(launch_policy)
+     swiglu_clamp_after_silu = bool(launch_policy & 256)
+     prequantized_input = bool(launch_policy & _DYNAMIC_PREQUANTIZED_INPUT_BIT)
+     nrv2_rescale_scales = bool(launch_policy & _DYNAMIC_NRV2_RESCALE_SCALES_BIT)
+@@ -17485,6 +17512,8 @@ def _tp_moe_dynamic_launch_op(
+         precomputed_cta_counts=_decode_dynamic_precomputed_cta_counts(launch_policy),
+         split_phase_pdl=_decode_dynamic_split_phase_pdl(launch_policy),
+         packed_m32=_decode_dynamic_packed_m32(launch_policy),
++        w4a8_p1_group_n=p1_group_n,
++        w4a8_p2_group_n=p2_group_n,
+         trellis_codebook=(PROCEDURAL_NPK if trellis_procedural_npk else LUT_E4M3),
+         trellis_exact_hadamard=bool(trellis_exact_hadamard),
+         trellis_fp32_boundary=bool(trellis_fp32_boundary),
+@@ -17613,6 +17642,8 @@ def _launch_dynamic(
+     precomputed_cta_counts: bool = False,
+     split_phase_pdl: bool = False,
+     packed_m32: bool = False,
++    w4a8_p1_group_n: int | None = None,
++    w4a8_p2_group_n: int | None = None,
+     trellis_codebook: str = LUT_E4M3,
+     trellis_exact_hadamard: bool = False,
+     trellis_fp32_boundary: bool = False,
+@@ -17663,6 +17694,8 @@ def _launch_dynamic(
+         precomputed_cta_counts=precomputed_cta_counts,
+         split_phase_pdl=split_phase_pdl,
+         packed_m32=packed_m32,
++        w4a8_p1_group_n=w4a8_p1_group_n,
++        w4a8_p2_group_n=w4a8_p2_group_n,
+         trellis_exact_hadamard=trellis_exact_hadamard,
+         trellis_fp32_boundary=trellis_fp32_boundary,
+         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
+@@ -20081,6 +20114,8 @@ def b12x_moe_fp4(
+             precomputed_cta_counts=bool(binding.precomputed_cta_counts),
+             split_phase_pdl=bool(getattr(decode_config, "split_phase_pdl", False)),
+             packed_m32=bool(getattr(decode_config, "packed_m32", False)),
++            w4a8_p1_group_n=decode_config.w4a8_p1_group_n,
++            w4a8_p2_group_n=decode_config.w4a8_p2_group_n,
+             share_input_across_experts=(
+                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
+                 or (
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py b/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
+index b0268ffaf..c4070ce5c 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_preparation.py
+@@ -1256,9 +1256,25 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
+         "csf_inline_phase2": csf_inline_phase2,
+         "split_phase_pdl": split_phase_pdl,
+         "packed_m32": packed_m32,
++        "w4a8_p1_group_n": plan.decode_config.w4a8_p1_group_n,
++        "w4a8_p2_group_n": plan.decode_config.w4a8_p2_group_n,
+     }
+ 
+ 
++def _w4a8_dynamic_options(dynamic, caps, weight_pack):
++    options = {}
++    for key in ("split_phase_pdl", "packed_m32", "w4a8_p1_group_n", "w4a8_p2_group_n"):
++        if dynamic.get(key):
++            options[key] = dynamic[key]
++    if (
++        weight_pack != W4A8_DEFAULT_WEIGHT_PACK
++        and dynamic["w4a8_repacked"]
++        and not (caps.weight_plan.trellis_bits or 0)
++    ):
++        options["w4a8_weight_pack"] = weight_pack
++    return options
++
++
+ def _dynamic_plan_materializes_intermediate(plan, caps, dynamic) -> bool:
+     """Return True when a prepared dynamic MoE plan materializes intermediates.
+ 
+@@ -1640,17 +1656,7 @@ def _program_carriers(
+             # The A operands come from the fused boundary, not from the
+             # kernel its run launches.
+             trellis_options["trellis_pre_quantized_a"] = True
+-        w4a8_dynamic_options = {}
+-        if dynamic.get("split_phase_pdl", False):
+-            w4a8_dynamic_options["split_phase_pdl"] = True
+-        if dynamic.get("packed_m32", False):
+-            w4a8_dynamic_options["packed_m32"] = True
+-        if (
+-            w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
+-            and dynamic["w4a8_repacked"]
+-            and not (caps.weight_plan.trellis_bits or 0)
+-        ):
+-            w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
++        w4a8_dynamic_options = _w4a8_dynamic_options(dynamic, caps, w4a8_weight_pack)
+         for dtype in (torch.int32, torch.int64):
+             launch, _ = _impl._get_dynamic_kernel(
+                 plan.weight_E,
+@@ -1952,17 +1958,7 @@ def compile_fused_moe_split_phases(
+         trellis_options["trellis_fp32_boundary"] = True
+     if trellis_codebook == PROCEDURAL_NPK and _impl._TRELLISMX_PRE_QUANTIZED_A:
+         trellis_options["trellis_pre_quantized_a"] = True
+-    w4a8_dynamic_options = {}
+-    if dynamic.get("split_phase_pdl", False):
+-        w4a8_dynamic_options["split_phase_pdl"] = True
+-    if dynamic.get("packed_m32", False):
+-        w4a8_dynamic_options["packed_m32"] = True
+-    if (
+-        w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
+-        and dynamic["w4a8_repacked"]
+-        and not (caps.weight_plan.trellis_bits or 0)
+-    ):
+-        w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
++    w4a8_dynamic_options = _w4a8_dynamic_options(dynamic, caps, w4a8_weight_pack)
+     launches = []
+     with torch.cuda.device(ordinal):
+         for split_phase in (1, 2):
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py b/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
+index 1902af684..d363a9f2a 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_tuning.py
+@@ -154,6 +154,12 @@ class MoeDecodeQuery:
+         return d
+ 
+ 
++# Index zero preserves the existing launch policy and kernel defaults (12, 8).
++# The two axes share the three remaining bits of the dynamic launch policy.
++_W4A8_P1_GROUPS = (None, 9)
++_W4A8_P2_GROUPS = (None, 4, 10, 20)
++
++
+ @dataclass(frozen=True)
+ class MoeDecodeConfig:
+     backend: str
+@@ -183,6 +189,8 @@ class MoeDecodeConfig:
+     nvfp4_decode_tc_chunk_groups: int = 1
+     split_phase_pdl: bool = False
+     packed_m32: bool = False
++    w4a8_p1_group_n: int | None = None
++    w4a8_p2_group_n: int | None = None
+ 
+     @classmethod
+     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
+@@ -218,6 +226,8 @@ class MoeDecodeConfig:
+                 "csf_inline_phase2",
+                 "split_phase_pdl",
+                 "packed_m32",
++                "w4a8_p1_group_n",
++                "w4a8_p2_group_n",
+             }
+             != expected
+         ):
+@@ -280,8 +290,10 @@ class MoeDecodeConfig:
+             "w4a16_block_size_m",
+             "w4a16_pipeline_stages",
+             "w4a16_fc1_pipeline_stages",
++            "w4a8_p1_group_n",
++            "w4a8_p2_group_n",
+         ):
+-            if payload[name] is not None and type(payload[name]) is not int:
++            if payload.get(name) is not None and type(payload[name]) is not int:
+                 raise TypeError(f"{name} must be an integer or null")
+         tiles = payload["w4a16_tile_config"]
+         if tiles is not None and (
+@@ -339,6 +351,8 @@ class MoeDecodeConfig:
+             nvfp4_decode_tc_chunk_groups=nvfp4_decode_tc_chunk_groups,
+             split_phase_pdl=split_phase_pdl,
+             packed_m32=packed_m32,
++            w4a8_p1_group_n=payload.get("w4a8_p1_group_n"),
++            w4a8_p2_group_n=payload.get("w4a8_p2_group_n"),
+         )
+ 
+     def to_dict(self) -> dict[str, object]:
+@@ -370,6 +384,8 @@ class MoeDecodeConfig:
+             "nvfp4_decode_tc_chunk_groups": self.nvfp4_decode_tc_chunk_groups,
+             "split_phase_pdl": self.split_phase_pdl,
+             "packed_m32": self.packed_m32,
++            "w4a8_p1_group_n": self.w4a8_p1_group_n,
++            "w4a8_p2_group_n": self.w4a8_p2_group_n,
+         }
+ 
+ 
+@@ -848,6 +864,32 @@ def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
+     return True, bool(materialized)
+ 
+ 
++def _sm120_w4a8_m128_eligible(query, device) -> bool:
++    """Unpinned, grouped token output with native materialized MX weights."""
++    if (
++        device is None
++        or device.compute_capability != (12, 0)
++        or query.quant_mode != "w4a8_mx"
++        or query.source_format != "fp4_e8m0_k32"
++        or query.activation not in {"silu", "situ"}
++        or query.io_dtype != "bfloat16"
++        or query.output_layout != "token"
++        or query.apply_router_weight_on_input
++        or query.split_fc1_scales
++        or query.collect_activation_amax
++        or query.hidden_size % 256
++        or query.intermediate_size % 64
++        or query.controls.get("dynamic_tile_mn") is not None
++        or query.controls.get("dynamic_work_source") == "ready_queue"
++        or query.controls.get("dynamic_w4a8_materialized") is False
++        or query.controls.get("dynamic_w4a8_share_input") is False
++        or _compact_n64_external_route_plan_requires_m16(query)
++    ):
++        return False
++    repacked, materialized = _w4a8_repacked_and_materialized(query)
++    return repacked and materialized
++
++
+ def _csf_inline_eligible(query, config):
+     """Only prepared compact CSF payloads expose inline scale candidates."""
+     tile = query.controls.get("dynamic_tile_mn")
+@@ -1440,6 +1482,23 @@ def validate_moe_decode_config(
+         )
+     ):
+         raise TypeError("Scale and NVFP4 lowering controls must be boolean")
++    if config.w4a8_p1_group_n is not None or config.w4a8_p2_group_n is not None:
++        for name, widths in (
++            ("w4a8_p1_group_n", _W4A8_P1_GROUPS),
++            ("w4a8_p2_group_n", _W4A8_P2_GROUPS),
++        ):
++            width = getattr(config, name)
++            if width is not None and type(width) is not int:
++                raise TypeError(f"{name} must be an integer or null")
++            if width not in widths:
++                raise ValueError(f"{name} must be one of {widths}")
++        if not (
++            config.backend == "dynamic"
++            and config.dynamic_tile_m == 128
++            and config.dynamic_route_mode == "grouped"
++            and _sm120_w4a8_m128_eligible(query, _device)
++        ):
++            raise ValueError("W4A8 strip widths require SM120 grouped materialized M128")
+     if config.packed_m32 and not _packed_m32_eligible(query, config):
+         raise ValueError(
+             "packed_m32 requires repacked non-N64 W4A8 MX grouped dynamic tile_m=32"
+@@ -1841,6 +1900,15 @@ def _csf_default_config(query, config, device):
+         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+     )
+     if _compact_w4a8_query(query):
++        inline_rows = config.dynamic_tile_m
++        if (
++            device.compute_capability == (12, 0)
++            and not query.prequantized_input
++            and inline_rows == 128
++        ):
++            # Promoting BF16 compute to M128 must not raise the previous
++            # M16 crossover for expanding the compact scale planes.
++            inline_rows = 16
+         result = replace(
+             config,
+             csf_inline_scales=bool(
+@@ -1849,9 +1917,8 @@ def _csf_default_config(query, config, device):
+                 and (
+                     config.backend == "micro"
+                     or (
+-                        config.dynamic_tile_m is not None
+-                        and query.routed_rows
+-                        <= config.dynamic_tile_m * query.num_experts
++                        inline_rows is not None
++                        and query.routed_rows <= inline_rows * query.num_experts
+                     )
+                 )
+             ),
+@@ -2589,16 +2656,16 @@ def _tuning_parameters(query, device):
+         default_cfg = _default_config(query, device)
+         if not default_cfg.csf_inline_scales:
+             extra_values["csf_inline_scales"] = (False,)
+-        # Gate each SM120 wide-M prefill lockout on exact eligibility and
+-        # consistency with default_cfg so effort="off" never excludes
+-        # default_cfg and the candidate space is never emptied.
++        # Keep the normal wide-prefill race bounded. Audit also compares
++        # expanded scales and a single reserve-aware resident grid.
++        audit = query.autotune_effort == AutotuneEffort.AUDIT
+         phase2_probe = replace(
+             default_cfg, csf_inline_scales=False, csf_inline_phase2=False
+         )
+         phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
+         if not phase2_eligible:
+             extra_values["csf_inline_phase2"] = (False,)
+-        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
++        elif not audit and query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
+             extra_values["csf_inline_phase2"] = (True,)
+         else:
+             extra_values["csf_inline_phase2"] = (False, True)
+@@ -2608,6 +2675,9 @@ def _tuning_parameters(query, device):
+             and query.controls.get("dynamic_tile_mn") is None
+         ):
+             extra_values["dynamic_tile_m"] = (128,)
++            if _sm120_w4a8_m128_eligible(query, device):
++                extra_values["w4a8_p1_group_n"] = _W4A8_P1_GROUPS
++                extra_values["w4a8_p2_group_n"] = _W4A8_P2_GROUPS
+         prequant_triton_ok = (
+             query.prequantized_input
+             and default_cfg.backend == "dynamic"
+@@ -2623,6 +2693,13 @@ def _tuning_parameters(query, device):
+             extra_values["route_planner"] = ("triton",)
+             if default_cfg.max_active_clusters is None:
+                 extra_values["max_active_clusters"] = (None,)
++                if audit:
++                    from b12x._lib.utils.device import effective_cooperative_sms
++
++                    cap = effective_cooperative_sms(
++                        None, query.reserve_sms, available_sms=device.sm_count
++                    )
++                    extra_values["max_active_clusters"] = (None, cap)
+     elif not query.csf_inline_scales:
+         extra_values["csf_inline_phase2"] = (False,)
+     if _compact_n64_external_route_plan_requires_m16(launch_query):
+@@ -2694,6 +2771,14 @@ def _tuning_parameters(query, device):
+     )
+ 
+     def compact_w4a8_search(p):
++        # Long compact micro grids remain legal, but are expensive to race.
++        if (
++            is_sm120
++            and compact_micro
++            and launch_query.num_tokens > 192
++            and p["backend"] == "micro"
++        ):
++            return False
+         if launch_query.quant_mode != "w4a8_mx" or p["backend"] != "dynamic":
+             return True
+         if compact_w4a8:
+@@ -3054,7 +3139,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
+ TUNING = TuningContract(
+     component_id="moe.decode",
+     query_schema_version=34,
+-    config_schema_version=39,
++    config_schema_version=40,
+     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
+     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
+     encode_query=MoeDecodeQuery.to_dict,
+@@ -3063,7 +3148,7 @@ TUNING = TuningContract(
+     validate_query=_validate_query,
+     validate_config=validate_moe_decode_config,
+     default_config=_default_config,
+-    candidate_contract_version=90,
++    candidate_contract_version=91,
+     knobs=(
+         Knob(
+             name="backend",
+@@ -3180,6 +3265,18 @@ TUNING = TuningContract(
+             when=FrozenMapping({"backend": "dynamic", "csf_inline_scales": False}),
+             otherwise=False,
+         ),
++        Knob(
++            name="w4a8_p1_group_n",
++            values=(None,),
++            binding=ParameterBinding.COMPILE,
++            when=FrozenMapping({"dynamic_tile_m": 128, "dynamic_route_mode": "grouped"}),
++        ),
++        Knob(
++            name="w4a8_p2_group_n",
++            values=(None,),
++            binding=ParameterBinding.COMPILE,
++            when=FrozenMapping({"dynamic_tile_m": 128, "dynamic_route_mode": "grouped"}),
++        ),
+         Knob(
+             name="compact_fuse_input_quantization",
+             values=(False,),
+diff --git a/tests/experimental/b12x/moe/test_compact_w4a8_backend_race.py b/tests/experimental/b12x/moe/test_compact_w4a8_backend_race.py
+index 611f2ef28..4f2ea2ac9 100644
+--- a/tests/experimental/b12x/moe/test_compact_w4a8_backend_race.py
++++ b/tests/experimental/b12x/moe/test_compact_w4a8_backend_race.py
+@@ -75,8 +75,53 @@ def test_capped_micro_survives_past_the_uncapped_grid_limit(device, effort, toke
+         for _, config in TUNING.eligible_plan(_query(tokens, effort), device).candidates
+     ]
+     micro = [config for config in configs if config.backend == "micro"]
+-    assert micro
+-    assert all(config.max_active_clusters is not None for config in micro)
++    if device == RTX and effort == "default":
++        assert {config.backend for config in configs} == {"dynamic"}
++    else:
++        assert micro
++        assert all(config.max_active_clusters is not None for config in micro)
++
++
++@pytest.mark.parametrize(
++    "tokens,expected",
++    [
++        (1, (64, 1, 1)),
++        (4, (64, 1, 1)),
++        (8, (64, 1, 1)),
++        (9, (128, 2, 2)),
++        (16, (128, 2, 2)),
++        (64, (128, 2, 2)),
++    ],
++)
++def test_sm120_compact_micro_fc1_default_and_race(tokens, expected):
++    device = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
++
++    def geometry(config):
++        return (
++            config.micro_fc1_tile_n,
++            config.micro_fc1_max_copy_groups,
++            config.micro_fc1_pipeline_stages,
++        )
++
++    untuned = _query(tokens, "off")
++    default = TUNING.configure(untuned, device=device, search=False).default
++    assert default.backend == "micro"
++    assert geometry(default) == expected
++
++    plan = TUNING.eligible_plan(_query(tokens), device)
++    assert {(64, 1, 1), (128, 2, 2)} <= {
++        geometry(config) for _, config in plan.candidates if config.backend == "micro"
++    }
++
++
++def test_sm120_compact_micro_pruning_only_changes_default_effort():
++    for tokens in (192, 193):
++        default = _choices(RTX, tokens)
++        audit = _choices(RTX, tokens, effort="audit")
++        assert default <= audit
++        assert ("micro", False) in audit
++        assert (("micro", False) in default) == (tokens == 192)
++        assert ("micro", False) in _choices(GB10, tokens)
+ 
+ 
+ def test_off_effort_keeps_expansion():
+diff --git a/tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py b/tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py
+index dd7d7d348..79a8c9cc7 100644
+--- a/tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py
++++ b/tests/experimental/b12x/moe/test_dynamic_kernel_fc1_shape.py
+@@ -58,6 +58,47 @@ def _compiled_fc1_shape(
+     )
+ 
+ 
++def test_m128_strip_schedules_have_distinct_compile_identities(monkeypatch):
++    from itertools import product
++
++    schedules = {}
++
++    def capture(launch, *args, compile_spec, **kwargs):
++        kernel = launch._kernel
++        schedule = (
++            kernel.materialized_phase1_kernel.p1_group_n,
++            kernel.materialized_phase2_kernel.p2_group_n,
++        )
++        schedules[compile_spec.hash_key] = schedule
++        raise _Compiled
++
++    monkeypatch.setattr(_impl, "b12x_compile", capture)
++    monkeypatch.setattr(
++        _impl, "current_cuda_stream", _impl.cute.runtime.make_fake_stream
++    )
++    monkeypatch.setattr(_impl, "_DYNAMIC_KERNEL_CACHE", {})
++    for p1, p2 in product((None, 9), (None, 4, 10, 20)):
++        with pytest.raises(_Compiled):
++            _impl._get_dynamic_kernel(
++                384,
++                4096,
++                5120,
++                768,
++                6,
++                24576,
++                topk_ids_dtype=torch.int32,
++                fast_math=True,
++                mac_override=170,
++                quant_mode="w4a8_mx",
++                w4a8_repacked=True,
++                share_input_across_experts=True,
++                planned_tile_m=128,
++                w4a8_p1_group_n=p1,
++                w4a8_p2_group_n=p2,
++            )
++    assert set(schedules.values()) == set(product((12, 9), (8, 4, 10, 20)))
++
++
+ @pytest.mark.parametrize("n,rows", [(320, 768), (384, 768), (1024, 2048)])
+ def test_w4a8_nvfp4_fc1_covers_padded_gate_and_up_halves(monkeypatch, n, rows):
+     assert _compiled_fc1_shape(monkeypatch, "w4a8_nvfp4", n)[0] == rows
+diff --git a/tests/experimental/b12x/moe/test_dynamic_w4a8_mxfp8_prequant.py b/tests/experimental/b12x/moe/test_dynamic_w4a8_mxfp8_prequant.py
+index 0ab1fecc6..393656004 100755
+--- a/tests/experimental/b12x/moe/test_dynamic_w4a8_mxfp8_prequant.py
++++ b/tests/experimental/b12x/moe/test_dynamic_w4a8_mxfp8_prequant.py
+@@ -9,6 +9,7 @@ from b12x.moe import fused_moe
+ from b12x.moe.fused_moe._binding_ops import (
+     prepared_moe_mxfp8_out,
+     prepared_moe_out,
++    supports_prequant_mxfp8,
+ )
+ from b12x.moe.fused_moe._impl import _heuristic_moe_decode_config
+ from b12x.moe.fused_moe._tuning import (
+@@ -21,6 +22,33 @@ from b12x.preparation.types import FrozenMapping
+ from tests.experimental.b12x.conftest import require_b12x
+ 
+ 
++def test_dynamic_prequant_respects_prepared_device_and_capacity():
++    from types import SimpleNamespace
++
++    from b12x.preparation import DeviceIdentity
++    from b12x.preparation.device import DetectedDevice
++
++    caps = SimpleNamespace(prequantized_input=True, max_tokens=640)
++    state = SimpleNamespace(
++        config=MoeDecodeConfig(
++            "dynamic", "triton", None, 128, dynamic_route_mode="grouped"
++        ),
++        scratch=SimpleNamespace(caps=caps),
++    )
++    prepared = SimpleNamespace(state=state)
++    plan = SimpleNamespace(_prepared=prepared)
++    for cc, limit in (((12, 0), 512), ((12, 1), 128)):
++        prepared.device = DetectedDevice(0, DeviceIdentity("nvidia", cc, 170, "test"))
++        assert supports_prequant_mxfp8(plan, limit)
++        assert not supports_prequant_mxfp8(plan, limit + 1)
++    prepared.device = DetectedDevice(0, DeviceIdentity("nvidia", (12, 0), 170, "test"))
++    caps.max_tokens = 129
++    assert supports_prequant_mxfp8(plan, 129)
++    assert not supports_prequant_mxfp8(plan, 130)
++    caps.prequantized_input = False
++    assert not supports_prequant_mxfp8(plan, 129)
++
++
+ def test_execution_capacity_and_query_prequantized_input_validation():
+     cap_default = fused_moe.ExecutionCapacity(max_tokens=128, top_k=6)
+     assert cap_default.input_format == "bf16"
+@@ -298,6 +326,10 @@ def test_dynamic_w4a8_mx_prequantized_matches_bf16_eager_and_compiled():
+         plan_mx.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
+     )
+ 
++    if torch.cuda.get_device_capability(device) == (12, 0):
++        assert supports_prequant_mxfp8(plan_mx, M)
++        assert not supports_prequant_mxfp8(plan_bf16, M)
++
+     # Validation checks on missing or unexpected a_scales.
+     with pytest.raises(ValueError, match="requires a_scales"):
+         states["mx"].bind(
+diff --git a/tests/experimental/b12x/moe/test_nvfp4_csf_dispatch.py b/tests/experimental/b12x/moe/test_nvfp4_csf_dispatch.py
+index e946dd1e6..7568a7998 100644
+--- a/tests/experimental/b12x/moe/test_nvfp4_csf_dispatch.py
++++ b/tests/experimental/b12x/moe/test_nvfp4_csf_dispatch.py
+@@ -314,7 +314,8 @@ def test_fp4_families_expose_inline_and_expansion_choices(source, mode, n, capac
+         ("w4a8_mx", 1152, 4096, "dynamic", 64, False, False),
+         ("w4a8_mx", 576, 8, "micro", None, True, False),
+         ("w4a8_mx", 576, 128, "dynamic", 16, True, False),
+-        ("w4a8_mx", 576, 512, "dynamic", 16, True, False),
++        ("w4a8_mx", 576, 511, "dynamic", 16, True, False),
++        ("w4a8_mx", 576, 512, "dynamic", 128, True, False),
+         ("w4a16", 1024, 4, "w4a16", None, False, False),
+         ("w4a16", 1024, 8, "w4a16", None, False, False),
+         ("w4a16", 1024, 16, "w4a16", None, True, False),
+diff --git a/tests/experimental/b12x/moe/test_sm121_w4a8_mx_m128_defaults.py b/tests/experimental/b12x/moe/test_sm121_w4a8_mx_m128_defaults.py
+index 21d284550..d15bb12f0 100644
+--- a/tests/experimental/b12x/moe/test_sm121_w4a8_mx_m128_defaults.py
++++ b/tests/experimental/b12x/moe/test_sm121_w4a8_mx_m128_defaults.py
+@@ -454,7 +454,7 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
+ 
+ 
+ @pytest.mark.parametrize("device", [_SM120, _SM103, None])
+-def test_non_sm121_and_deviceless_defaults_are_invariant(
++def test_sm120_compact_promotion_preserves_other_device_defaults(
+     monkeypatch: pytest.MonkeyPatch,
+     device: DeviceIdentity | None,
+ ) -> None:
+@@ -473,7 +473,7 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
+     )
+     assert _heuristic_moe_decode_config(q_dense, device).dynamic_tile_m == 64
+ 
+-    # Compact-N64 BF16 prefill stays M16 on SM120, SM103, and device=None.
++    # Only SM120 promotes these compact shards on the devices under test.
+     q_n64_bf16 = _make_query(
+         num_experts=128,
+         hidden_size=4096,
+@@ -482,9 +482,9 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
+         num_tokens=1024,
+         prequantized_input=False,
+     )
+-    assert _heuristic_moe_decode_config(q_n64_bf16, device).dynamic_tile_m == 16
++    bf16 = _heuristic_moe_decode_config(q_n64_bf16, device)
++    assert bf16.dynamic_tile_m == (128 if device == _SM120 else 16)
+ 
+-    # Compact-N64 prequantized at r/e=32 (<48) stays M64 on SM120, SM103, and device=None.
+     q_n64_pq = _make_query(
+         num_experts=384,
+         hidden_size=5120,
+@@ -493,7 +493,8 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
+         num_tokens=2048,
+         prequantized_input=True,
+     )
+-    assert _heuristic_moe_decode_config(q_n64_pq, device).dynamic_tile_m == 64
++    prequant = _heuristic_moe_decode_config(q_n64_pq, device)
++    assert prequant.dynamic_tile_m == (128 if device == _SM120 else 64)
+ 
+ 
+ @pytest.mark.parametrize(
+diff --git a/tests/experimental/b12x/moe/test_sm121_w4a8_mx_noncsf_defaults.py b/tests/experimental/b12x/moe/test_sm121_w4a8_mx_noncsf_defaults.py
+index f6a02cda4..c3e6ff04c 100644
+--- a/tests/experimental/b12x/moe/test_sm121_w4a8_mx_noncsf_defaults.py
++++ b/tests/experimental/b12x/moe/test_sm121_w4a8_mx_noncsf_defaults.py
+@@ -519,7 +519,7 @@ def test_sm121_noncsf_boundaries_and_exclusions(
+             "dynamic",
+             64,
+         ),
+-        # Compact-N64 r/e=10 stays M16 (BF16) / M64 (prequant) on non-SM121 / device=None.
++        # Compact-N64 at ten rows per expert crosses the SM120 M128 boundary.
+         (
+             dict(
+                 num_experts=512,
+@@ -545,7 +545,7 @@ def test_sm121_noncsf_boundaries_and_exclusions(
+         ),
+     ],
+ )
+-def test_non_sm121_and_deviceless_defaults_unchanged(
++def test_non_sm121_and_deviceless_tile_selection(
+     device: DeviceIdentity | None,
+     kwargs: dict[str, object],
+     want_backend: str,
+@@ -553,6 +553,8 @@ def test_non_sm121_and_deviceless_defaults_unchanged(
+ ) -> None:
+     query = _make_query(**kwargs)
+     cfg = TUNING.default_config(query, device)
++    if device == _SM120 and query.intermediate_size % 128 == 64:
++        want_tile_m = 128
+     assert cfg.backend == want_backend
+     assert cfg.dynamic_tile_m == want_tile_m
+     validate_moe_decode_config(query, cfg, device)
+diff --git a/tests/experimental/b12x/moe/test_w4a8_compact_dynamic_splitk.py b/tests/experimental/b12x/moe/test_w4a8_compact_dynamic_splitk.py
+index 5c2fac370..991f2289d 100644
+--- a/tests/experimental/b12x/moe/test_w4a8_compact_dynamic_splitk.py
++++ b/tests/experimental/b12x/moe/test_w4a8_compact_dynamic_splitk.py
+@@ -10,6 +10,7 @@ from b12x.moe._shared.kernels.w4a8_compact_activation import (
+     W4A8CompactMicroActivationKernel,
+ )
+ from b12x.moe._shared.kernels.w4a8_compact_micro import (
++    _DirectW4A8CompactLaunch,
+     _coalesced_eligible,
+     _layout,
+     _split_k_buffer_sizes,
+@@ -120,6 +121,35 @@ def test_coalesced_eligible_and_splitk_layout_contracts():
+         )
+ 
+ 
++@pytest.mark.parametrize(
++    "arch,sms,tile_n,stages,limit",
++    [(120, 170, 64, 1, 255), (120, 170, 128, 2, 85), (121, 48, 64, 1, 48)],
++)
++def test_compact_fc1_split_window_fits_workspace(arch, sms, tile_n, stages, limit):
++    launch = _DirectW4A8CompactLaunch(
++        max_tokens=16,
++        num_topk=6,
++        k=5120,
++        n=576,
++        experts=384,
++        input_scale_count=384,
++        down_scale_count=384,
++        swiglu_limit=None,
++        fast_math=True,
++        fc1_tile_n=tile_n,
++        fc1_pipeline_stages=stages,
++        fc1_max_copy_groups=stages,
++        sm_count=sms,
++        sm_version=arch,
++    )
++    fc1 = launch.projection
++    assert fc1.split_k_max_base_tasks == limit
++    assert 2 in fc1.valid_splits
++    assert 2 * limit <= fc1.max_split_grid
++    assert 2 * limit * fc1.split_slot_floats <= launch.split_k_partials_floats
++    assert limit <= launch.split_k_arrive_len
++
++
+ @pytest.fixture(scope="module")
+ def splitk_experts_by_csf():
+     device = require_b12x()
+diff --git a/tests/experimental/b12x/moe/test_w4a8_prefill_m128.py b/tests/experimental/b12x/moe/test_w4a8_prefill_m128.py
+index eb5a7071c..87922fc7c 100644
+--- a/tests/experimental/b12x/moe/test_w4a8_prefill_m128.py
++++ b/tests/experimental/b12x/moe/test_w4a8_prefill_m128.py
+@@ -1556,10 +1556,14 @@ def test_w4a8_m128_worksteal_swizzle_buckets_and_reset_contracts():
+         rem = task_slot - full_strip_tasks
+         return full_strips * group_n + (rem % rem_n), rem // rem_n
+ 
+-    # Verify N3 (Phase 1, including output_tiles < 3) and N8 (Phase 2) are exact bijections.
++    # Include exact strips, partial strips and a split between scale halves.
+     for group_n, tile_counts in (
+         (3, (1, 2, 3, 4, 5, 9, 11, 12)),
++        (9, (1, 8, 9, 10, 11, 12, 18, 19)),
++        (4, (3, 4, 5, 40)),
+         (8, (1, 2, 7, 8, 9, 16, 17)),
++        (10, (9, 10, 11, 40)),
++        (20, (19, 20, 21, 40)),
+     ):
+         for output_tiles in tile_counts:
+             for total_source_halves in (1, 2, 5):
+@@ -1711,9 +1715,11 @@ def test_w4a8_m128_triton_route_plan_kernels_zero_worksteal_counters():
+             assert barrier_epoch.item() == 0
+ 
+ 
+-@pytest.mark.parametrize(("inter_tiles", "n64_tail"), [(1, False), (6, True)])
++@pytest.mark.parametrize(
++    ("inter_tiles", "n64_tail", "group_n"), [(1, False, 12), (6, True, 12), (6, True, 9)]
++)
+ def test_w4a8_m128_phase1_worksteal_n3_swizzle_and_empty_direct(
+-    inter_tiles: int, n64_tail: bool
++    inter_tiles: int, n64_tail: bool, group_n: int
+ ):
+     """Direct SM120 Phase-1 work-stealing across output_tiles < 3 and = 11, all 6 buckets, and empty."""
+     import cutlass
+@@ -1779,19 +1785,20 @@ def test_w4a8_m128_phase1_worksteal_n3_swizzle_and_empty_direct(
+     task_head = torch.zeros((1,), dtype=torch.int32, device=device)
+     p2_task_head = torch.zeros((1,), dtype=torch.int32, device=device)
+ 
+-    p1 = W4A8MaterializedPhase1Kernel(
+-        source_tile_m=128,
+-        n64_repacked=False,
+-        n64_tail=n64_tail,
+-        num_topk=1,
+-    )
+-
+     def _p(dtype, t, align=16):
+         return make_ptr(
+             dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+         )
+ 
+     def _compile(use_dyn: bool):
++        p1 = W4A8MaterializedPhase1Kernel(
++            source_tile_m=128,
++            n64_repacked=False,
++            n64_tail=n64_tail,
++            num_topk=1,
++            p1_group_n=group_n if use_dyn else 12,
++        )
++
+         @cute.jit
+         def _wrap(
+             pa_p,
+diff --git a/tests/experimental/b12x/moe/test_w4a8_prefill_optimizations.py b/tests/experimental/b12x/moe/test_w4a8_prefill_optimizations.py
+index 579afc6e3..e746a0b84 100644
+--- a/tests/experimental/b12x/moe/test_w4a8_prefill_optimizations.py
++++ b/tests/experimental/b12x/moe/test_w4a8_prefill_optimizations.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
++from itertools import product
+ from pathlib import Path
+ 
+ import pytest
+@@ -26,6 +28,7 @@ from b12x.moe.fused_moe._impl import (
+     _decode_dynamic_skip_zero_scatter,
+     _decode_dynamic_split_phase_launch,
+     _decode_dynamic_split_phase_pdl,
++    _decode_dynamic_w4a8_group_n,
+     _dynamic_uses_split_materialized,
+     _encode_dynamic_launch_policy,
+ )
+@@ -432,6 +435,118 @@ def test_fused_router_hist_helpers_and_validation(monkeypatch):
+         )
+ 
+ 
++@pytest.mark.parametrize("prequant", [False, True])
++@pytest.mark.parametrize("activation", ["silu", "situ"])
++def test_sm120_compact_m128_density_and_control_boundaries(prequant, activation):
++    query = replace(
++        _make_w4a8_query(
++            num_tokens=512,
++            intermediate_size=576,
++            prequantized_input=prequant,
++        ),
++        activation=activation,
++    )
++    for tokens, expected in ((128, 16), (129, 16), (511, 16), (512, 128)):
++        q = replace(query, num_tokens=tokens, routed_rows=tokens * query.top_k)
++        cfg = TUNING.configure(q, device=_SM120).default
++        assert cfg.dynamic_tile_m == expected
++        assert TUNING.lower(q, _SM120, TUNING.config_payload(cfg)) == cfg
++    for control in (
++        "dynamic_w4a8_repacked",
++        "dynamic_w4a8_share_input",
++        "dynamic_w4a8_materialized",
++    ):
++        q = replace(query, controls=FrozenMapping({control: False}))
++        fallback = TUNING.default_config(q, _SM120)
++        assert fallback.dynamic_tile_m == (64 if prequant else 16)
++
++
++def test_sm120_wide_prefill_strip_choices_and_reservation():
++    q = replace(
++        _make_w4a8_query(
++            num_tokens=4096,
++            hidden_size=5120,
++            intermediate_size=576,
++            csf_inline_scales=True,
++        ),
++        reserve_sms=4,
++    )
++    default = TUNING.default_config(q, _SM120)
++    base = TUNING.config_payload(default)
++    assert TUNING.lower(q, _SM120, base) == default
++    choices = {cfg for _, cfg in TUNING.choices(q, _SM120)}
++    assert choices == {
++        replace(default, w4a8_p1_group_n=p1, w4a8_p2_group_n=p2)
++        for p1, p2 in product((None, 9), (None, 4, 10, 20))
++    }
++    audit = replace(q, autotune_effort="audit")
++    candidates = {cfg for _, cfg in TUNING.choices(audit, _SM120)}
++    assert choices <= candidates
++    assert {c.max_active_clusters for c in candidates} == {None, 166}
++    assert {c.csf_inline_phase2 for c in candidates} == {False, True}
++    assert all(not c.csf_inline_scales for c in candidates)
++    off = replace(q, autotune_effort="off")
++    assert [cfg for _, cfg in TUNING.choices(off, _SM120)] == [default]
++    for cfg in candidates:
++        assert MoeDecodeConfig.from_config(TUNING.config_payload(cfg)) == cfg
++    legacy = dict(base)
++    del legacy["w4a8_p1_group_n"], legacy["w4a8_p2_group_n"]
++    assert MoeDecodeConfig.from_config(FrozenMapping(legacy)) == default
++    for name, width, error in (
++        ("w4a8_p1_group_n", 9.0, TypeError),
++        ("w4a8_p1_group_n", 5, ValueError),
++        ("w4a8_p2_group_n", True, TypeError),
++        ("w4a8_p2_group_n", 9, ValueError),
++    ):
++        with pytest.raises(error, match=name):
++            TUNING.configure(
++                q, device=_SM120, override=replace(default, **{name: width})
++            )
++    tuned = replace(default, w4a8_p1_group_n=9)
++    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
++    for query, cfg, device in (
++        (q, tuned, sm121),
++        (q, replace(tuned, dynamic_tile_m=64), _SM120),
++        (
++            replace(q, controls=FrozenMapping({"dynamic_w4a8_repacked": False})),
++            tuned,
++            _SM120,
++        ),
++    ):
++        with pytest.raises(ValueError, match="strip widths"):
++            validate_moe_decode_config(query, cfg, device)
++
++
++def test_strip_widths_preserve_other_dynamic_policy_fields():
++    # Exercise the carrier independently of the subset of flags legal together.
++    for enabled in (False, True):
++        kwargs = dict(
++            volatile_launch_state=True,
++            external_route_plan_requested=True,
++            policy_max_active_clusters=(1 << 27) - 2,
++            planned_tile_m=128,
++            planned_direct_routing=False,
++            w4a8_n64_repacked=True,
++            precomputed_cta_counts=enabled,
++            split_phase_pdl=enabled,
++            packed_m32=enabled,
++            w4a8_weight_pack="canonical_presplit" if enabled else "standard",
++            nrv2_rescale_scales=enabled,
++            reserve_sms=255,
++            prequantized_input=True,
++            materialized_fc1_cta_budget=3,
++        )
++        baseline = _encode_dynamic_launch_policy(**kwargs)
++        for p1, p2 in product((None, 9), (None, 4, 10, 20)):
++            policy = _encode_dynamic_launch_policy(
++                **kwargs, w4a8_p1_group_n=p1, w4a8_p2_group_n=p2
++            )
++            assert policy & ~(7 << 49) == baseline
++            assert _decode_dynamic_w4a8_group_n(policy) == (p1, p2)
++            signed = policy - _DYNAMIC_RAW_ROUTES_BIT
++            assert _decode_dynamic_w4a8_group_n(signed) == (p1, p2)
++
++
+ def test_dynamic_launch_policy_bitfield_roundtrip_and_split_helper():
+     for precomputed in (False, True):
+         for split_pdl in (False, True):
+diff --git a/tests/experimental/b12x/moe/test_w4a8_prefill_wave315.py b/tests/experimental/b12x/moe/test_w4a8_prefill_wave315.py
+index e22fa0c92..bae7c07cc 100644
+--- a/tests/experimental/b12x/moe/test_w4a8_prefill_wave315.py
++++ b/tests/experimental/b12x/moe/test_w4a8_prefill_wave315.py
+@@ -655,6 +655,10 @@ def test_w4a8_prefill_strided_a_preinit_scatter_and_asym_csf(
+         csf_inline_scales=False,
+         csf_inline_phase2=True,
+     )
++    if num_tokens == 3072 and torch.cuda.get_device_capability(device) == (12, 0):
++        from dataclasses import replace
++
++        cfg_asym = replace(cfg_asym, w4a8_p1_group_n=9, w4a8_p2_group_n=10)
+ 
+     # 1. Baseline contiguous MXFP8 with materialized scales & zeroed scatter.
+     cap_base = ExecutionCapacity(
+diff --git a/tests/experimental/b12x/preparation/test_compact_moe_geometry.py b/tests/experimental/b12x/preparation/test_compact_moe_geometry.py
+index 973f5f0c2..fcefd45a7 100644
+--- a/tests/experimental/b12x/preparation/test_compact_moe_geometry.py
++++ b/tests/experimental/b12x/preparation/test_compact_moe_geometry.py
+@@ -13,9 +13,8 @@ from .test_fused_moe_effort import DEVICES, query
+ def test_native_compact_search_preserves_default_and_explores_fc1_tiles(device):
+     q = replace(query(tokens=8), intermediate_size=576)
+     configuration = TUNING.configure(q, device=device)
+-    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
+-    assert configuration.default.micro_fc1_tile_n == expected_tile_n
+     candidates = [config for _, config in TUNING.iterate(configuration)]
++    assert configuration.default in candidates
+     assert {c.micro_fc1_tile_n for c in candidates if c.backend == "micro"} == {64, 128}
+     assert all(c.micro_fc1_tile_n == 128 for c in candidates if c.backend != "micro")
+     for config in candidates:
+@@ -109,8 +108,8 @@ def test_compact_geometry_and_materialized_budget_remain_independent():
+ def test_compact_copy_group_choices_preserve_default_and_roundtrip(device):
+     q = replace(query(tokens=8), intermediate_size=576, csf_inline_scales=True)
+     configuration = TUNING.configure(q, device=device)
+-    assert configuration.default.micro_fc1_max_copy_groups == 2
+     configs = [c for _, c in TUNING.iterate(configuration)]
++    assert configuration.default in configs
+     assert {c.micro_fc1_max_copy_groups for c in configs if c.backend == "micro"} == {
+         1,
+         2,
+@@ -196,10 +195,12 @@ def test_compact_geometry_copy_and_input_quantization_choices(device):
+         for fuse in ((False, True) if tile == 128 else (False,))
+         for inline in (False, True)
+     }
+-    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
+-    assert configuration.default.micro_fc1_tile_n == expected_tile_n
+-    assert configuration.default.micro_fc1_max_copy_groups == 2
+-    assert configuration.default.compact_fuse_input_quantization is False
++    default = configuration.default
++    assert default.micro_fc1_tile_n == 64
++    expected_depth = 1 if device.compute_capability == (12, 0) else 2
++    assert default.micro_fc1_max_copy_groups == expected_depth
++    assert default.micro_fc1_pipeline_stages == expected_depth
++    assert default.compact_fuse_input_quantization is False
+     for _, config in TUNING.iterate(configuration):
+         assert MoeDecodeConfig.from_config(FrozenMapping(config.to_dict())) == config
+ 
+@@ -242,8 +243,8 @@ def test_compact_input_quantization_rejects_unpaired_n64_tiles():
+ def test_compact_pipeline_stage_choices_preserve_default_and_roundtrip(device):
+     q = replace(query(tokens=8), intermediate_size=576, csf_inline_scales=True)
+     configuration = TUNING.configure(q, device=device)
+-    assert configuration.default.micro_fc1_pipeline_stages == 2
+     configs = [config for _, config in TUNING.iterate(configuration)]
++    assert configuration.default in configs
+     assert {
+         (
+             c.micro_fc1_tile_n,

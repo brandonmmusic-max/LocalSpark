@@ -1,0 +1,949 @@
+diff --git a/.github/workflows/python-cpu.yml b/.github/workflows/python-cpu.yml
+index f517f520..f2ed2c12 100644
+--- a/.github/workflows/python-cpu.yml
++++ b/.github/workflows/python-cpu.yml
+@@ -226,6 +226,7 @@ jobs:
+             tests/recipes/test_steering_aot.py \
+             tests/recipes/test_deepseek4_hosts.py \
+             tests/recipes/test_deepseek41_hosts.py \
++            tests/recipes/test_deepseek41_solodspark_v075.py \
+             tests/recipes/test_steering_sidecar.py \
+             tests/recipes/test_glm53_steering_sidecar.py \
+             tests/recipes/test_deepseek41_canonical_resident_csf.py \
+diff --git a/docs/TODO.txt b/docs/TODO.txt
+index 5b348e74..32e81274 100644
+--- a/docs/TODO.txt
++++ b/docs/TODO.txt
+@@ -634,3 +634,20 @@
+     clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
+     currently export text-only with `--language-model-only`. Close once their
+     vision encoders pass HF parity and multimodal server checks.
++
++[ ] Qualify DeepSeek V4.1 `--solodspark-checkpoint` on SM120 TP4: export and
++    `flare run` with the public SoloDSpark (LocalSpark) v1 checkpoint, with and
++    without `--steering-sidecar`; prove draft-tail parity of the prepared b12x
++    decode-mode GlobalKVTap MLA against the Triton gather fallback; and measure
++    acceptance and step time against stock DSpark at concurrency 1, 16, and 64.
++    GlobalKVTap decoders and drafts currently run unstaged.
++
++[ ] Port SoloDSpark LiteTree tree verification for 1 to 2 requests: tree
++    attention ancestors and global-KV staging in `attention.py`, tree Engram
++    publishing, path-indexed window and compressor commits, the 16-node
++    LiteTree scorer rounds, rank-zero tree and GlobalKV index broadcasts, and
++    a width ladder covering every adaptive verification width. The LiteTree
++    scorer, best-first tree builder, and tree verifier already live in
++    `components/litetree_solodspark.py`; close once 1 to 2 request rounds
++    serve through `flare run` with SoloDSpark acceptance at or above packed
++    DSpark chains.
+diff --git a/docs/models/deepseek.md b/docs/models/deepseek.md
+index 30bcfea9..336ed48c 100644
+--- a/docs/models/deepseek.md
++++ b/docs/models/deepseek.md
+@@ -106,6 +106,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
+   - `--steering-sidecar PATH`: removes a layer direction from attention and
+     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
+     (unsupported on reference SM103 preparation).
++  - `--solodspark-checkpoint PATH` (with `--speculative-method solodspark` or
++    `dspark`): loads a SoloDSpark (LocalSpark) checkpoint whose
++    `mtp_merged.safetensors` replaces the DSpark draft tensors. When it adds
++    `mtp.2.global_kv_tap.*`, the last draft layer adds a read-only
++    cross-attention delta over target layer 20's compressed global KV at the
++    top-512 indices that target layer 36 selected for the request's last
++    committed token; the decoder commits those indices per state row outside
++    the KV pages, and drafts below 16 requests apply the tap. Tapped decoders
++    run unstaged. Composes with `--steering-sidecar`. The checkpoint's
++    LiteTree tree verification rounds for 1 to 2 requests are designed, not
++    implemented: every batch verifies packed DSpark chains, and LiteTree-only
++    checkpoints are rejected. Unsupported on reference SM103 preparation; GPU
++    export and serving are unqualified ([docs/TODO.txt](../TODO.txt)).
+ - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
+   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
+   placement/schedule/fusion policies derived from hardware topology and explicit
+diff --git a/hyperflare_recipes/recipes/deepseek41/attention.py b/hyperflare_recipes/recipes/deepseek41/attention.py
+index a187f576..5c88c171 100644
+--- a/hyperflare_recipes/recipes/deepseek41/attention.py
++++ b/hyperflare_recipes/recipes/deepseek41/attention.py
+@@ -4222,7 +4222,8 @@ class PreparedAttention:
+             **({} if pad_rows is None else {"pad_rows": pad_rows}),
+         )
+ 
+-    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None):
++    def run_prefix(self, source, metadata, selection, *, indices, window_cache=None,
++                   logical_selected_handoff: list[torch.Tensor] | None = None):
+         """Run full-chunk QKV, window write, global KV compression, and indexer before half-MLA."""
+         m = metadata
+         if window_cache is None:
+@@ -4336,6 +4337,8 @@ class PreparedAttention:
+                 if is_producer:
+                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
+                     candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
++                if logical_selected_handoff is not None:
++                    logical_selected_handoff.append(selected)
+                 if getattr(self, "dedup_map_indexed", False) and selected.is_cuda:
+                     use_req_pt = getattr(self, "mla_uses_request_page_table", False)
+                     map_pt = m.page_table if use_req_pt else m.token_page_table
+@@ -4397,18 +4400,19 @@ class PreparedAttention:
+ 
+     def __call__(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+                  mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
+-                 prequant_qkv_bases=None, shard_inputs=None):
++                 prequant_qkv_bases=None, shard_inputs=None, logical_selected_handoff: list[torch.Tensor] | None = None):
+         enc_bases = qkv_encoded_bases if qkv_encoded_bases is not None else prequant_qkv_bases
+         output, records, selection, _ = self._run(
+             source, metadata, selection, indices=indices, replay_start=replay_start,
+             window_cache=window_cache, mma_pads=mma_pads, pad_rows=pad_rows,
+             after_q_b=after_q_b, qkv_encoded_bases=enc_bases, shard_inputs=shard_inputs,
++            logical_selected_handoff=logical_selected_handoff,
+         )
+         return output, records, selection
+ 
+     def _run(self, source, metadata, selection, *, indices=None, replay_start=None, window_cache=None,
+              mma_pads=None, pad_rows=None, after_q_b=None, qkv_encoded_bases=None,
+-             prequant_qkv_bases=None, shard_inputs=None):
++             prequant_qkv_bases=None, shard_inputs=None, logical_selected_handoff: list[torch.Tensor] | None = None):
+         if prequant_qkv_bases is None:
+             prequant_qkv_bases = qkv_encoded_bases
+         m = metadata
+@@ -4761,6 +4765,8 @@ class PreparedAttention:
+                         candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
+                     dependency = selected
+                 obs_selected = selected
++                if logical_selected_handoff is not None:
++                    logical_selected_handoff.append(selected)
+                 if getattr(self, "dedup_map_indexed", False) and selected is not None and selected.is_cuda:
+                     use_req_pt_r = getattr(self, "mla_uses_request_page_table", False)
+                     map_pt_r = m.page_table if use_req_pt_r else page_table
+diff --git a/hyperflare_recipes/recipes/deepseek41/bootstrap.py b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+index 07271602..28241097 100644
+--- a/hyperflare_recipes/recipes/deepseek41/bootstrap.py
++++ b/hyperflare_recipes/recipes/deepseek41/bootstrap.py
+@@ -473,9 +473,17 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
+ 
+ 
+ def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
+-                   logit_slice=None, backbone=None, **kwargs):
++                   logit_slice=None, backbone=None, global_kv_index_state=None, **kwargs):
+     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
+     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
++    if global_kv_index_state is not None:
++        from .global_kv_tap import GLOBAL_KV_TAP_MAX_BATCH
++
++        metadata = args[2] if len(args) >= 3 else kwargs["metadata"]
++        kwargs.update(
++            global_kv_index_state=global_kv_index_state,
++            use_global_kv_tap=int(metadata.starts.numel()) < GLOBAL_KV_TAP_MAX_BATCH,
++        )
+     return PreparedDraft(*args, vocabulary_runtime=runtime,
+                          logit_slice=logit_slice, backbone=backbone, **kwargs)
+ 
+@@ -484,20 +492,20 @@ def _forward_factories(mla_compute_mode, *, vision,
+                        draft_vocabulary_runtime=None, kv_runtime=None, engram_gather_runtime=None,
+                        examples=None, row_shard_prefill=False, row_shard_attention=False, dfly2=False,
+                        policy: DeepSeek41TP3Policy | None = None,
+-                       push_v2_peer_ptrs=None):
++                       push_v2_peer_ptrs=None, global_kv_index_state=None):
+     """Bind attention arithmetic, the proposal head's BF16 gather channel, and typed TP3/TP4 policy."""
+     draft_factory = (
+         partial(PreparedDFly2Draft, mla_compute_mode=mla_compute_mode, examples=examples)
+         if dfly2 else
+         partial(_prepare_draft, draft_vocabulary_runtime=draft_vocabulary_runtime,
+                 mla_compute_mode=mla_compute_mode, examples=examples, policy=policy,
+-                push_v2_peer_ptrs=push_v2_peer_ptrs)
++                push_v2_peer_ptrs=push_v2_peer_ptrs, global_kv_index_state=global_kv_index_state)
+     )
+     return (partial(PreparedDecoder, vision=vision, mla_compute_mode=mla_compute_mode,
+                     kv_runtime=kv_runtime, engram_gather_runtime=engram_gather_runtime,
+                     examples=examples, row_shard_prefill=row_shard_prefill,
+                     row_shard_attention=row_shard_attention, policy=policy,
+-                    push_v2_peer_ptrs=push_v2_peer_ptrs),
++                    push_v2_peer_ptrs=push_v2_peer_ptrs, global_kv_index_state=global_kv_index_state),
+             draft_factory)
+ 
+ 
+@@ -557,6 +565,10 @@ class PreparationConfig(BasePreparationConfig):
+     def steering_sidecar(self) -> str | None:
+         return self.parameters.steering_sidecar
+ 
++    @property
++    def solodspark_checkpoint(self) -> str | None:
++        return self.parameters.solodspark_checkpoint
++
+     @property
+     def expert_scale_compression(self) -> str | None:
+         return self.parameters.expert_scale_compression.encoding
+@@ -632,8 +644,12 @@ class PreparationConfig(BasePreparationConfig):
+     def __post_init__(self):
+         if not isinstance(self.parameters, DeepSeek41Parameters):
+             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
+-        if self.speculative_method not in (None, "dspark", "dfly2"):
+-            raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
++        if self.speculative_method not in (None, "dspark", "dfly2", "solodspark"):
++            raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', 'dfly2', or 'solodspark'")
++        if self.speculative_method == "solodspark" and self.solodspark_checkpoint is None:
++            raise ValueError("DeepSeek V4.1 SoloDSpark requires --solodspark-checkpoint")
++        if self.solodspark_checkpoint is not None and self.speculative_method not in ("dspark", "solodspark"):
++            raise ValueError("--solodspark-checkpoint requires --speculative-method solodspark or dspark")
+         if self.mtp_only and (not self.dspark
+                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
+             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
+@@ -698,6 +714,8 @@ class PreparationConfig(BasePreparationConfig):
+                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+             if self.steering_sidecar is not None:
+                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
++            if self.solodspark_checkpoint is not None:
++                raise ValueError("reference SM103 preparation does not support --solodspark-checkpoint")
+             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
+             if self.markov_head_quantization not in (None, "fp8"):
+@@ -2201,6 +2219,15 @@ def _resolve_resident_canonical_offload_params(
+     )
+ 
+ 
++def _solodspark_checkpoint_sha256(config) -> str | None:
++    """Return the composite SoloDSpark checkpoint digest separating tuning and forward identities."""
++    if config.solodspark_checkpoint is None:
++        return None
++    from .solodspark_weights import inspect_solodspark_checkpoint
++
++    return inspect_solodspark_checkpoint(config.solodspark_checkpoint, verify_sha256=True)["checkpoint_sha256"]
++
++
+ def _preparation_identity_payload(
+     config_json: Mapping[str, object],
+     headers: Sequence[str],
+@@ -2210,6 +2237,7 @@ def _preparation_identity_payload(
+     trellismx_manifest_sha256: str | None = None,
+     dfly_identity: Mapping[str, object] | None = None,
+     steering_sidecar_sha256: str | None = None,
++    solodspark_checkpoint_sha256: str | None = None,
+ ) -> dict[str, object]:
+     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
+     payload: dict[str, object] = {
+@@ -2227,6 +2255,8 @@ def _preparation_identity_payload(
+         payload["dfly2"] = dfly_identity
+     if steering_sidecar_sha256 is not None:
+         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
++    if solodspark_checkpoint_sha256 is not None:
++        payload["solodspark_checkpoint_sha256"] = solodspark_checkpoint_sha256
+     return payload
+ 
+ 
+@@ -2605,7 +2635,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+                                     trellismx_source=tmx_source,
+                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
+                                     policy=policy,
+-                                    peers=peers)
++                                    peers=peers,
++                                    solodspark_checkpoint=config.solodspark_checkpoint)
+         if config.is_dfly2:
+             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+             from .config import (
+@@ -2831,6 +2862,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+             dfly_identity=dfly_identity,
+             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
++            solodspark_checkpoint_sha256=_solodspark_checkpoint_sha256(config),
+         )
+         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+         identity_payload = {**tuning_payload, **tiered.identity_fields()}
+@@ -2954,6 +2986,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+                 token_base=129280, sentinel_names=("image_start", "image_start", "image_newline", "image_end"),
+                 feature_type=1, image_slots=config.image_concurrency, arena=feature_arena)
+             vision_storage = {}
++        global_kv_index_state = None
++        if weights.draft is not None and getattr(weights.draft, "global_kv_tap", None) is not None:
++            from .global_kv_tap import GlobalKVIndexState
++
++            global_kv_index_state = GlobalKVIndexState.allocate(state_rows + 1, device)
++            session.register_benchmark_resource(
++                "global_kv_indices", global_kv_index_state, restore=global_kv_index_state.reset
++            )
+         decoder_factory, draft_factory = _forward_factories(config.mla_compute_mode,
+             vision=vision_state,
+             draft_vocabulary_runtime=draft_vocabulary_collective,
+@@ -2964,7 +3004,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+             row_shard_attention=config.row_shard_attention,
+             dfly2=config.is_dfly2,
+             policy=policy,
+-            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs)
++            push_v2_peer_ptrs=None if push_v2_inbox is None else push_v2_inbox.peer_ptrs,
++            global_kv_index_state=global_kv_index_state)
+         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
+             name: getattr(admission, name) for name in admission.__dataclass_fields__},
+             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
+@@ -3314,6 +3355,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+             if _sp is not None and _sp.pool is not None:
+                 _sp.materialize()
+         pool.clear_for_preparation()
++        if global_kv_index_state is not None:
++            global_kv_index_state.reset()
+ 
+     if feature_pool is not None:
+         feature_pool.release_backing()
+@@ -3461,6 +3504,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+         )
+     session.freeze()
+     pool.clear_for_preparation()
++    if global_kv_index_state is not None:
++        global_kv_index_state.reset()
+     torch.cuda.synchronize(device)
+     torch.cuda.empty_cache()
+     release_unused()
+@@ -3560,6 +3605,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+         resources=(scoring, weights, tables, pool, requests, inputs, admission, commands, forwards,
+             compiled, stream, graph_pool, session, h24_split_arrive,
+             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, context_collective, small_peer_slab, push_v2_inbox, coordinator, speculation, confidence,
++            global_kv_index_state,
+             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
+         close_resources=tuple(dict.fromkeys(c for c in
+             (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, push_v2_inbox, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+diff --git a/hyperflare_recipes/recipes/deepseek41/decoder.py b/hyperflare_recipes/recipes/deepseek41/decoder.py
+index 5a5ef47e..37508cf0 100644
+--- a/hyperflare_recipes/recipes/deepseek41/decoder.py
++++ b/hyperflare_recipes/recipes/deepseek41/decoder.py
+@@ -5790,6 +5790,7 @@ class PreparedLayer:
+         deferred_src_b=None,
+         prelaunched_engram_side=None,
+         residual_handoff=None,
++        logical_selected_handoff: list[torch.Tensor] | None = None,
+         has_draft_ctx: bool = False,
+         mega_out=None,
+         mega_post_norm_out=None,
+@@ -5839,6 +5840,7 @@ class PreparedLayer:
+             deferred_src_b=deferred_src_b,
+             prelaunched_engram_side=prelaunched_engram_side,
+             residual_handoff=residual_handoff,
++            logical_selected_handoff=logical_selected_handoff,
+             has_draft_ctx=has_draft_ctx,
+             mega_out=mega_out,
+             mega_post_norm_out=mega_post_norm_out,
+@@ -9641,6 +9643,7 @@ class PreparedLayer:
+         deferred_src_b=None,
+         prelaunched_engram_side=None,
+         residual_handoff=None,
++        logical_selected_handoff: list[torch.Tensor] | None = None,
+         has_draft_ctx: bool = False,
+         mega_out=None,
+         mega_post_norm_out=None,
+@@ -9754,6 +9757,7 @@ class PreparedLayer:
+         pipelined_attn = getattr(self, "pipelined_attn", None)
+         pipelined_attn_hc = getattr(self, "pipelined_attn_hc", False)
+         pipelined_ffn = getattr(self, "pipelined_ffn", False)
++        selection_kw = {} if logical_selected_handoff is None else {"logical_selected_handoff": logical_selected_handoff}
+         if pipelined_attn == "full":
+             wo_pad = h_pad if h_pad > h else None
+             if pipelined_attn_hc:
+@@ -9853,7 +9857,9 @@ class PreparedLayer:
+                 pending_engram = _start_concurrent(
+                     cr_engram, eng_src, dependencies=(normalized,), copy_input=False, anchors=(normalized,)
+                 )
+-            prefix_state = self.attention.run_prefix(normalized, metadata, selection, indices=indices, window_cache=window_cache)
++            prefix_state = self.attention.run_prefix(
++                normalized, metadata, selection, indices=indices, window_cache=window_cache, **selection_kw
++            )
+             _, wc, kv_records, selection, _, _ = prefix_state
+             out_a = self.attention.run_mla_wo_half(prefix_state, metadata, indices=indices, half_idx=0, pad_rows=wo_pad)
+             att0_deps = ()
+@@ -9986,6 +9992,7 @@ class PreparedLayer:
+                     **({} if full_wo_pad is None else {"pad_rows": full_wo_pad}),
+                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
+                     **({} if after_q_b is None else {"after_q_b": after_q_b}),
++                    **selection_kw,
+                 )
+                 if defer_engram_side and side is None:
+                     _launch_engram_side(attended)
+@@ -9997,6 +10004,7 @@ class PreparedLayer:
+                     indices=indices,
+                     window_cache=window_cache,
+                     **({} if prequant_qkv_bases is None else {"qkv_encoded_bases": prequant_qkv_bases}),
++                    **selection_kw,
+                 )
+                 observations = {}
+             att_reduce_deps = ()
+@@ -10540,6 +10548,8 @@ def configure_engram_side(
+ class PreparedDecoder:
+     host_rows = None
+     packing = None
++    global_kv_index_state = None
++    global_kv_index_layer = None
+     glue_pass2 = concatenated_feedback = False
+     mma_pad_layouts = ()
+     _mma_pads = None
+@@ -10578,6 +10588,7 @@ class PreparedDecoder:
+         engram_gather_runtime=None,
+         push_v2_peer_ptrs=None,
+         policy: DeepSeek41TP3Policy | None = None,
++        global_kv_index_state=None,
+     ):
+         if scratch.local_logits.dtype != torch.float32 or scratch.logits.dtype != torch.float32:
+             raise ValueError("DeepSeek target vocabulary logits require FP32 storage")
+@@ -10705,6 +10716,15 @@ class PreparedDecoder:
+                 (0, 0) if self.encoder_only else (self.output_metadata.token_ids.numel(), len(self.aux_layers) * 5120)
+             )
+             self.auxiliary_dtype = torch.bfloat16
++        # SoloDSpark GlobalKVTap: persist the index-source layer's top-K selection of each request's last
++        # committed token so the draft tap can read the matching global KV records.
++        tap_weights = None if weights.draft is None else getattr(weights.draft, "global_kv_tap", None)
++        self.global_kv_index_state = global_kv_index_state if tap_weights is not None else None
++        self.global_kv_index_layer = (
++            int(tap_weights.index_source_layer)
++            if self.global_kv_index_state is not None and not self.encoder_only
++            else None
++        )
+         if self.encoder_only:
+             self.auxiliary = None
+         elif examples is not None:
+@@ -12321,6 +12341,7 @@ class PreparedDecoder:
+         packed_engram_blk0_by_consumer = {}
+         mma_pads = self._mma_pads if self._mma_pads is not None else allocate_mma_pads(self.mma_pad_layouts, dev)
+         decoder_start = self.weights.config.decoder_start
++        global_kv_selected = global_kv_metadata = None
+         for index, layer in enumerate(self.layers):
+             boundary = None
+             if layer.boundary is not None:
+@@ -12421,6 +12442,11 @@ class PreparedDecoder:
+             )
+             residual_handoff = [] if deferred_aux_capture else None
+             layer_kw = {}
++            logical_selected_handoff = None
++            if self.global_kv_index_state is not None and index == self.global_kv_index_layer:
++                # The draft maps logical records against its own page table. Later target layers reuse physical slots.
++                logical_selected_handoff = []
++                layer_kw["logical_selected_handoff"] = logical_selected_handoff
+             if residual_handoff is not None:
+                 layer_kw["residual_handoff"] = residual_handoff
+             if ffn_engram_overlaps is not None:
+@@ -12486,6 +12512,13 @@ class PreparedDecoder:
+             if self.index_capture_layers and index in self.index_capture_layers:
+                 column = self.index_capture_layers.index(index)
+                 auxiliary[:, column, :].copy_(selection[0])
++            if logical_selected_handoff is not None:
++                selected = logical_selected_handoff[-1] if logical_selected_handoff else (
++                    selection[0] if selection is not None else None
++                )
++                global_kv_selected, global_kv_metadata = self._capture_global_kv_selection(
++                    selected, metadata, source_metadata
++                )
+             if deferred_aux_capture:
+                 aux_residual = residual_handoff[0]
+                 feedback = aux_residual if self.fused_feedback else _mean_four_streams_bf16(aux_residual)
+@@ -12556,13 +12589,32 @@ class PreparedDecoder:
+             if self.compact_head and not self.compact_logits:
+                 hidden = hidden[samples]
+             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
++            if global_kv_selected is not None:
++                self.global_kv_index_state.commit(global_kv_selected, global_kv_metadata.lengths, global_kv_metadata)
+         context_angles = (
+             indices.angles.get((False, 0))
+             if self.mode == "verify" and self.packing is None and indices is not None and indices.angles
+             else None
+         )
++        if self.mode == "verify" and global_kv_selected is not None:
++            return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles,
++                                               global_kv_selected)
+         return hidden, logits, auxiliary, (staging, tuple(records), raw_history, context_angles)
+ 
++    def _capture_global_kv_selection(self, selected, metadata, source_metadata):
++        """Return ``(selected, metadata)`` for the GlobalKVTap index-source layer, or ``(None, None)``.
++
++        Verification commits run against the caller's metadata, so a verify capture requires the row
++        layout of ``source_metadata``; prefill and decode commit against the metadata at the capture layer.
++        """
++        topk = int(self.global_kv_index_state.indices.shape[1])
++        if (not isinstance(selected, torch.Tensor)
++                or tuple(selected.shape) != (metadata.positions.numel(), topk)
++                or (self.mode == "verify" and metadata is not source_metadata)):
++            return None, None
++        # Later layers reuse selection buffers, so keep a copy until the commit after verification.
++        return selected.clone(), metadata
++
+     def commit(self, counts, records, metadata, *, hidden=None, last_hidden=None, width=None):
+         if self.window_commit is None:
+             raise ValueError("accepted decoder commits require verification staging")
+@@ -12626,3 +12678,5 @@ class PreparedDecoder:
+                 save_hidden(selected, last_hidden, metadata.state_rows, counts > 0)
+         else:
+             self.table_requests.commit(counts, raw_history, metadata)
++        if self.global_kv_index_layer is not None and len(records) >= 5:
++            self.global_kv_index_state.commit(records[4], counts, metadata)
+diff --git a/hyperflare_recipes/recipes/deepseek41/dspark.py b/hyperflare_recipes/recipes/deepseek41/dspark.py
+index 61d06ea7..748ee36b 100644
+--- a/hyperflare_recipes/recipes/deepseek41/dspark.py
++++ b/hyperflare_recipes/recipes/deepseek41/dspark.py
+@@ -14,7 +14,7 @@ from hyperflare_recipes.components.host_embedding import HostRowGather
+ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+ from ignition.preparation.tuning import register_finalizer
+ 
+-from .attention import AttentionGeometry, AttentionIndices, Rotary, resolve_split_swa_h24
++from .attention import AttentionGeometry, AttentionIndices, Rotary, normalize, resolve_split_swa_h24
+ from .decoder import (
+     PreparedLayer,
+     _collapse_and_normalize,
+@@ -66,7 +66,8 @@ class PreparedDraft:
+     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime,
+                  coordinator, session, name, workspace, mla_compute_mode="auto", vocabulary_parallel=False,
+                  examples=None, logit_slice: tuple[int, int] | None = None, backbone=None,
+-                 policy: DeepSeek41TP3Policy | None = None, push_v2_peer_ptrs=None):
++                 policy: DeepSeek41TP3Policy | None = None, push_v2_peer_ptrs=None,
++                 global_kv_index_state=None, use_global_kv_tap: bool = True):
+         if scratch.local_logits.dtype != torch.bfloat16 or scratch.logits.dtype != torch.bfloat16:
+             raise ValueError("DSpark proposal vocabulary logits require BF16 storage")
+         self.weights, self.scratch, self.metadata = weights, scratch, metadata
+@@ -205,10 +206,69 @@ class PreparedDraft:
+         self.head = PreparedVocabularyProjection(head_scratch_in, head, local_logits, head_out,
+             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+             workspace=workspace, gather=not vocabulary_parallel, **head_kwargs).functional(session=session)
++        self.global_kv_index_state = global_kv_index_state
++        self.global_kv_tap = self._prepare_global_kv_tap(
++            weights, metadata, pool, backbone, session=session, name=name, workspace=workspace,
++            enabled=use_global_kv_tap and global_kv_index_state is not None,
++        )
+         if backbone is None:
+             self.window_metadata.functional()
+         register_finalizer(session, self.release_outputs)
+ 
++    def _prepare_global_kv_tap(self, weights, metadata, pool, backbone, *, session, name, workspace, enabled):
++        """Prepare the SoloDSpark GlobalKVTap over every sampled draft row, or return ``None``."""
++        tap_weights = weights.draft.global_kv_tap if enabled else None
++        if tap_weights is None:
++            return None
++        rows = int(metadata.sample_indices.numel())
++        shared = getattr(backbone, "global_kv_tap", None)
++        if shared is not None and getattr(shared, "_mla_rows", None) in (None, rows):
++            return shared
++        from .global_kv_tap import PreparedGlobalKVTap
++        from .pool import PAGE_TOKENS
++
++        page_key = f"layer{tap_weights.kv_source_layer}.latent_page"
++        if page_key not in pool.pages:
++            raise KeyError(f"GlobalKVTap requires read-only target KV page {page_key!r}")
++        return PreparedGlobalKVTap(
++            tap_weights,
++            pool.pages[page_key],
++            Rotary(weights.config, metadata.positions.device),
++            eps=weights.config.text["rms_norm_eps"],
++            page_size=PAGE_TOKENS,
++            session=session,
++            name=f"{name}.global_kv_tap",
++            workspace=workspace,
++            max_rows=rows,
++        )
++
++    def _tapped_draft_tail(self, residual, pre_mix, metadata):
++        """Collapse sampled rows, add the GlobalKVTap delta, and apply the final draft RMSNorm.
++
++        Returns ``(hidden, head_hidden)`` like ``_collapse_and_normalize(..., return_collapsed=True)``, with
++        ``head_hidden`` holding the tapped pre-norm residual.
++        """
++        tap, state = self.global_kv_tap, self.global_kv_index_state
++        samples = metadata.sample_indices
++        norm = self.weights.draft.norm
++        eps = self.weights.config.text["rms_norm_eps"]
++        positions = metadata.positions[samples]
++        if residual.is_cuda and tap._can_use_fused_draft_tail(int(samples.numel()), int(state.indices.shape[1])):
++            head_input, hidden = tap.forward_fused_draft_tail(
++                residual[samples], pre_mix[samples], draft_norm_weight=norm, positions=positions,
++                starts=metadata.starts, page_table=metadata.page_table,
++                index_table=state.indices, state_rows=metadata.state_rows,
++            )
++            return hidden, head_input
++        _, collapsed = _collapse_and_normalize(residual, pre_mix, norm, eps, samples=samples, return_collapsed=True)
++        head_input = collapsed + tap(
++            collapsed, positions=positions, starts=metadata.starts, page_table=metadata.page_table,
++            selected_indices=state.load(metadata.state_rows),
++        )
++        hidden = torch.empty_like(head_input)
++        normalize(head_input, norm, hidden, eps)
++        return hidden, head_input
++
+     def release_outputs(self):
+         self.scratch = self.metadata = self.head_hidden = None
+ 
+@@ -243,10 +303,13 @@ class PreparedDraft:
+                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
+             )
+         residual, = incoming
+-        hidden, head_hidden = _collapse_and_normalize(
+-            residual, pre_mix, self.weights.draft.norm, self.weights.config.text["rms_norm_eps"],
+-            samples=metadata.sample_indices, return_collapsed=True,
+-        )
++        if self.global_kv_tap is None:
++            hidden, head_hidden = _collapse_and_normalize(
++                residual, pre_mix, self.weights.draft.norm, self.weights.config.text["rms_norm_eps"],
++                samples=metadata.sample_indices, return_collapsed=True,
++            )
++        else:
++            hidden, head_hidden = self._tapped_draft_tail(residual, pre_mix, metadata)
+         rows = metadata.starts.numel()
+         features = {"head_hidden": head_hidden.view(rows, -1, head_hidden.shape[-1])}
+         logit_slice = getattr(self, "logit_slice", None)
+diff --git a/hyperflare_recipes/recipes/deepseek41/recipe.py b/hyperflare_recipes/recipes/deepseek41/recipe.py
+index 666f43d3..09e7cac0 100644
+--- a/hyperflare_recipes/recipes/deepseek41/recipe.py
++++ b/hyperflare_recipes/recipes/deepseek41/recipe.py
+@@ -40,6 +40,16 @@ from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITOR
+ from .tp3_policy import DeepSeek41TP3Policy
+ 
+ 
++def _inspect_solodspark_checkpoint(path: str) -> dict[str, Any]:
++    """Return ``inspect_solodspark_checkpoint`` for ``--solodspark-checkpoint``, mapping failures to ``UsageError``."""
++    from .solodspark_weights import inspect_solodspark_checkpoint
++
++    try:
++        return inspect_solodspark_checkpoint(path, verify_sha256=True)
++    except (OSError, ValueError) as exc:
++        raise UsageError(f"invalid --solodspark-checkpoint: {exc}") from exc
++
++
+ def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
+     """Return full SHA-256 hex digest of ``steering_sidecar`` bytes (or missing marker)."""
+     if path is None:
+@@ -208,6 +218,18 @@ class DeepSeek41Parameters(RecipeParameters):
+         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+     )
++    solodspark_checkpoint: str | None = param(
++        None,
++        flag="--solodspark-checkpoint",
++        metavar="PATH",
++        value_type=str,
++        group="speculative decoding",
++        scope=ParameterScope.COMBINE,
++        requires_speculation=True,
++        help="path to a SoloDSpark (LocalSpark) checkpoint directory whose mtp_merged.safetensors replaces the"
++             " DSpark draft weights and may add the GlobalKVTap; used with --speculative-method solodspark or dspark",
++        status_label=lambda v: f"SoloDSpark ({Path(v).name})" if v else None,
++    )
+     packed_prefill: bool = param(
+         False,
+         flag="--packed-prefill",
+@@ -457,6 +479,7 @@ class DeepSeek41Parameters(RecipeParameters):
+                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
++        self._validate_solodspark()
+         if self.row_shard_attention and not self.row_shard_prefill:
+             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
+@@ -484,6 +507,22 @@ class DeepSeek41Parameters(RecipeParameters):
+             if self.tiered_moe_offload.extents_dir is not None and (lcm_shards is None or int(lcm_shards) <= 1):
+                 raise UsageError("--offload-extents-dir is not supported for pre-encoded MXFP4 CSF checkpoints")
+ 
++    def _validate_solodspark(self) -> None:
++        method = None if self.speculation is None else self.speculation.method
++        if method == "solodspark" and self.solodspark_checkpoint is None:
++            raise UsageError("--speculative-method solodspark requires --solodspark-checkpoint")
++        if self.solodspark_checkpoint is None:
++            return
++        if method not in ("solodspark", "dspark"):
++            raise UsageError("--solodspark-checkpoint requires --speculative-method solodspark or dspark")
++        info = _inspect_solodspark_checkpoint(self.solodspark_checkpoint)
++        if not info["has_mtp_merged"]:
++            # LiteTree tree rounds are designed, not implemented in this recipe (docs/TODO.txt).
++            raise UsageError(
++                "--solodspark-checkpoint requires mtp_merged.safetensors; LiteTree-only checkpoints need"
++                " SoloDSpark tree verification rounds, which this recipe does not prepare"
++            )
++
+     def _supports_shared_extents_gpus(self, context: ParameterContext) -> bool:
+         """True when context GPUs are unspecified or all support SM120/SM121 shared extents."""
+         gpus = tuple(getattr(context, "gpus", None) or ())
+@@ -617,7 +656,7 @@ class DeepSeek41Parameters(RecipeParameters):
+     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+         if (
+             self.speculation is not None
+-            and self.speculation.method == "dspark"
++            and self.speculation.method in ("dspark", "solodspark")
+             and context.checkpoint is not None
+             and context.checkpoint.ranks is not None
+             and context.world_size in context.checkpoint.ranks
+@@ -724,6 +763,11 @@ class DeepSeek41Parameters(RecipeParameters):
+                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
+             steering_sha = digest
+             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
++        if self.solodspark_checkpoint is not None:
++            info = _inspect_solodspark_checkpoint(self.solodspark_checkpoint)
++            entries.append(
++                ("deepseek41.solodspark_checkpoint_sha256", ParameterScope.DRAFT_WEIGHT, info["checkpoint_sha256"])
++            )
+         if self.speculation is None:
+             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+         policy = self.resolve_policy(context)
+@@ -910,6 +954,8 @@ RECIPE = Recipe(
+         "dfly2": SpeculativeMethod(
+             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
+         ),
++        # Integrated DSpark draft with SoloDSpark mtp_merged weights and the optional GlobalKVTap.
++        "solodspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=None, label="SoloDSpark"),
+     }),
+     # Recommended sampling, including top-p 1.0:
+     # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference and
+diff --git a/hyperflare_recipes/recipes/deepseek41/staged.py b/hyperflare_recipes/recipes/deepseek41/staged.py
+index b762869b..4dd585ac 100644
+--- a/hyperflare_recipes/recipes/deepseek41/staged.py
++++ b/hyperflare_recipes/recipes/deepseek41/staged.py
+@@ -6788,6 +6788,7 @@ def wrap_staged_forward(
+             decoder is None
+             or getattr(decoder, "_offload_runtime", None) is not None
+             or getattr(decoder, "dfly2_indices", False)
++            or getattr(decoder, "global_kv_index_layer", None) is not None
+             or getattr(forward, "_can_defer_early_prefetch", False)
+         ):
+             return forward
+@@ -6800,6 +6801,7 @@ def wrap_staged_forward(
+             or getattr(forward, "sparse_verification", False)
+             or getattr(decoder, "_offload_runtime", None) is not None
+             or getattr(decoder, "dfly2_indices", False)
++            or getattr(decoder, "global_kv_index_layer", None) is not None
+         ):
+             return forward
+         return StagedParallelDraftForward(forward, name=name, policy=resolved)
+@@ -6810,6 +6812,7 @@ def wrap_staged_forward(
+             or getattr(decoder, "scoring", None) is not None
+             or getattr(decoder, "_offload_runtime", None) is not None
+             or getattr(decoder, "dfly2_indices", False)
++            or getattr(decoder, "global_kv_index_layer", None) is not None
+             or getattr(decoder, "row_shard_roce", False)
+         ):
+             return forward
+diff --git a/hyperflare_recipes/recipes/deepseek41/weights.py b/hyperflare_recipes/recipes/deepseek41/weights.py
+index 3c8bb8b9..fab9df9d 100644
+--- a/hyperflare_recipes/recipes/deepseek41/weights.py
++++ b/hyperflare_recipes/recipes/deepseek41/weights.py
+@@ -7,6 +7,7 @@
+ from collections.abc import Mapping
+ from dataclasses import dataclass, fields, is_dataclass, replace
+ from functools import partial
++from pathlib import Path
+ import sys
+ 
+ import torch
+@@ -25,6 +26,12 @@ from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+ from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
+ 
+ from .config import ModelConfig, row_shard_attention_encoder_layers
++from .solodspark_weights import (
++    GlobalKVTapWeights,
++    inspect_solodspark_checkpoint,
++    is_merged_mtp_key,
++    resolve_mtp_merged_dir,
++)
+ from .steering import SteeringSidecar
+ from ignition.preparation.rebuild_manifest import (
+     CONTAINER_FIELDS,
+@@ -142,7 +149,7 @@ def _retain_wo_scale_rows() -> bool:
+     return not hasattr(wo_projection, "run_inv_rope_out")
+ 
+ 
+-@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
++@weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head', 'global_kv_tap'))
+ @dataclass(frozen=True)
+ class DSparkWeights:
+     layers: tuple[LayerWeights, ...]
+@@ -154,6 +161,8 @@ class DSparkWeights:
+     markov_head: object
+     confidence_head: torch.Tensor | None = None
+     draft_head: object | None = None
++    # Present only when a SoloDSpark mtp_merged.safetensors overlay adds mtp.<last>.global_kv_tap.*.
++    global_kv_tap: GlobalKVTapWeights | None = None
+ 
+     @classmethod
+     def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
+@@ -165,6 +174,17 @@ class DSparkWeights:
+         main_rows = main_projection_partition(
+             loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
+         )
++        global_kv_tap = None
++        # GlobalKVTap tensors only enter the sources through a SoloDSpark mtp_merged overlay.
++        if getattr(loader, "solodspark_checkpoint", None) is not None:
++            text = loader.config.text
++            global_kv_tap = GlobalKVTapWeights.load_from_loader(
++                loader,
++                prefix=f"{last}.global_kv_tap",
++                head_dim=int(text["head_dim"]),
++                kv_source_layer=int(text["kv_source_layer_ids"][-1]),
++                index_source_layer=int(text["index_source_layer_ids"][-1]),
++            )
+         embed_name = last + ".markov_head.embed.weight"
+         if park_markov_embedding is None:
+             markov_embedding = loader.load_tensor(embed_name)
+@@ -183,7 +203,8 @@ class DSparkWeights:
+             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
+                                       temporary=temporary) if vocabulary_parallel_sampling
+             else loader.load_tensor(markov_name, temporary=temporary),
+-            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None)
++            loader.load_tensor(last + ".confidence_head.proj.weight") if confidence else None,
++            global_kv_tap=global_kv_tap)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -206,7 +227,7 @@ class ModelWeights:
+              vocabulary_parallel_sampling=False, engram_full_projection=None,
+              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+-             host_allocator=None, policy=None, peers=None):
++             host_allocator=None, policy=None, peers=None, solodspark_checkpoint=None):
+         config = ModelConfig.load(manifest.metadata_path)
+         if row_shard_attention and shard.world_size > 1:
+             config.require_planned_attention_schedule()
+@@ -226,7 +247,8 @@ class ModelWeights:
+                                  host_allocator=host_allocator,
+                                  policy=policy,
+                                  row_shard_attention=row_shard_attention,
+-                                 peers=peers) as loader:
++                                 peers=peers,
++                                 solodspark_checkpoint=solodspark_checkpoint) as loader:
+             if park_embedding:
+                 with _parking_pool():
+                     embedding = _park_on_host(
+@@ -303,13 +325,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
+     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
+                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
+                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
++                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
++                 solodspark_checkpoint=None):
+         if expert_scale_compression not in (None, "csf"):
+             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+         from .exl3 import Exl3DequantCache
+ 
+         self.config = ModelConfig.load(manifest.metadata_path)
+         self.dspark = dspark
++        self.solodspark_checkpoint = (
++            None if solodspark_checkpoint is None else Path(solodspark_checkpoint).expanduser()
++        )
++        self._solodspark_bf16_overrides = {}
+         self.expert_scale_compression = expert_scale_compression
+         if self.config.is_exl3:
+             self.trellismx_source = None
+@@ -369,10 +396,73 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
+             else frozenset()
+         )
+ 
++    def __enter__(self):
++        super().__enter__()
++        if self.dspark and self.solodspark_checkpoint is not None:
++            self._overlay_solodspark_mtp()
++        return self
++
++    def _overlay_solodspark_mtp(self) -> None:
++        """Replace base ``mtp.*`` sources with SoloDSpark ``mtp_merged.safetensors`` tensors.
++
++        Only floating replacements for quantized projections need conversion to MXFP8. Direct tensor
++        reads, including GlobalKVTap, use the overlay sources regardless of the optional merge manifest.
++        Untouched MXFP4 expert weights exported as int8 keep their base sources.
++        """
++        merged_dir = resolve_mtp_merged_dir(self.solodspark_checkpoint)
++        if merged_dir is None:
++            return
++        info = inspect_solodspark_checkpoint(self.solodspark_checkpoint, verify_sha256=True)
++        merge_manifest = info.get("merge_manifest") or {}
++        replacements = {}
++        dense_overrides = {}
++        unexpected: list[str] = []
++        with torch.inference_mode(False):
++            overlay = dict(self._session.weights((merged_dir / "mtp_merged.safetensors",)))
++        for name, source in overlay.items():
++            if not is_merged_mtp_key(name):
++                continue
++            if ".experts." in name and source.dtype == torch.int8:
++                continue
++            module = name[: -len(".weight")] if name.endswith(".weight") else None
++            if module is not None and f"{module}.scale" not in overlay:
++                scaled = f"{module}.scale" in self._sources
++                if scaled and source.dtype == torch.float8_e4m3fn:
++                    raise ValueError(f"mtp_merged.safetensors: FP8 {name} requires matching {module}.scale")
++                if source.dtype in (torch.bfloat16, torch.float16, torch.float32) and (
++                    scaled or self._has_exl3_linear(module)
++                ):
++                    dense_overrides[module] = source
++                    continue
++            if name in self._sources or ".global_kv_tap." in name:
++                replacements[name] = source
++            else:
++                unexpected.append(name)
++        if self.prefixes is None:
++            if unexpected:
++                raise ValueError(
++                    f"mtp_merged.safetensors contains MTP keys absent from the base checkpoint: {unexpected[:10]}"
++                )
++            missing = sorted(
++                module for module in merge_manifest.get("merged_modules", ())
++                if module not in dense_overrides and f"{module}.weight" not in replacements
++            )
++            if missing:
++                raise ValueError(
++                    f"merge_manifest.json lists merged_modules absent from mtp_merged.safetensors: {missing[:10]}"
++                )
++        # Publish only after validation, replacing any earlier floating override of a native FP8 pair.
++        for name, source in replacements.items():
++            if name.endswith(".weight"):
++                self._solodspark_bf16_overrides.pop(name.removesuffix(".weight"), None)
++            self._sources[name] = source
++        self._solodspark_bf16_overrides.update(dense_overrides)
++
+     def close(self) -> None:
+         """Release loader-scoped transient GPU helper caches."""
+         self._exl3_cache.clear()
+         self._expert_scale_scratch.clear()
++        self._solodspark_bf16_overrides.clear()
+ 
+     def __exit__(self, *exc):
+         shared, self.shared_columns = self.shared_columns, None
+@@ -494,6 +584,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
+         )
+ 
+     def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
++        if prefix in self._solodspark_bf16_overrides:
++            return self._solodspark_bf16_dense_blocks(
++                prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
++            )
+         if getattr(self.config, "is_exl3", False):
+             self._reject_conflicting_exl3_weight(prefix)
+             weight_key = f"{prefix}.weight"
+@@ -537,6 +631,36 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
+             prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
+         )
+ 
++    def _solodspark_bf16_dense_blocks(self, prefix, *, rows, columns, pad, temporary, k_alignment):
++        """Quantize a floating SoloDSpark projection slice directly to (1, 32) MXFP8 blocks."""
++        from hyperflare_recipes.components.weights import _aligned_range
++        from ignition.preparation.persistent import persistent_empty
++        from .exl3 import _quantize_fp32_to_mxfp8_blocks
++
++        self._require_open()
++        source = self._solodspark_bf16_overrides[prefix]
++        n_dim, k_dim = int(source.shape[0]), int(source.shape[1])
++        r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
++        c0, c1 = _aligned_range(columns, max(k_dim, columns[1]) if pad and columns else k_dim, 32)
++        out_rows, out_cols = r1 - r0, c1 - c0
++        allocate = torch.empty if temporary or out_cols % k_alignment else persistent_empty
++        values = allocate((out_rows, out_cols), dtype=torch.float8_e4m3fn, device=self.device)
++        scales = torch.empty((out_rows, out_cols // 32), dtype=torch.uint8, device=self.device)
++        live_rows = max(0, min(r1, n_dim) - r0)
++        live_cols = max(0, min(c1, k_dim) - c0)
++        if live_rows != out_rows or live_cols != out_cols:
++            values.zero_()
++            scales.fill_(127)
++        if live_rows > 0 and live_cols > 0:
++            staged = torch.empty((live_rows, live_cols), dtype=source.dtype, device=self.device)
++            self._copy(staged, source[r0:r0 + live_rows, c0:c0 + live_cols])
++            self._session.flush()
++            # Preserve FP16 and FP32 precision until the single rounding to MXFP8.
++            block, scale = _quantize_fp32_to_mxfp8_blocks(staged.float(), name=prefix)
++            values[:live_rows, :live_cols].copy_(block)
++            scales[:live_rows, : live_cols // 32].copy_(scale)
++        return values, scales, 1, 32
++
+     def load_attention_output(self, prefix, groups, *, pad=False, **kwargs):
+         if getattr(self.config, "is_exl3", False):
+             names = self._manifest_names()
+@@ -1473,6 +1597,8 @@ def annotate_deepseek41_weights(
+                 _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+             else:
+                 _annotate_tree(draft.draft_head, opaque)
++        if draft.global_kv_tap is not None:
++            _annotate_tree(draft.global_kv_tap, replicated)
+     elif weights.draft is not None:
+         _annotate_tree(weights.draft, opaque)
+ 

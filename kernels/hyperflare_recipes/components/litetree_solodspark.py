@@ -2758,6 +2758,7 @@ def _litetree_layernorm_depth_rows_kernel(
     mutates_args=("emb_buf", "proj_buf", "u_root", "p_emb_root", "mk_d0_out"),
 )
 def _litetree_fork_root(
+    dependencies: list[torch.Tensor],
     roots64: torch.Tensor,
     embed_weight: torch.Tensor,
     wu_proj_w: torch.Tensor,
@@ -2801,6 +2802,7 @@ def _litetree_fork_root(
 
 @_litetree_fork_root.register_fake
 def _fake_litetree_fork_root(
+    dependencies,
     roots64, embed_weight, wu_proj_w, prior_w, mk_embed, mk_head_vals, mk_head_scale,
     emb_buf, proj_buf, u_root, p_emb_root, mk_d0_out,
     bf16_projections, has_markov_emb, compute_mk_d0, mk_fp8, stream_handle,
@@ -2813,6 +2815,7 @@ def _fake_litetree_fork_root(
     mutates_args=("h_norm_buf", "hp_raw_buf", "hp_buf", "m_wm_buf", "g_mix", "gh_hp", "mlp_h_term"),
 )
 def _litetree_fork_hidden(
+    dependencies: list[torch.Tensor],
     hidden: torch.Tensor,
     wh_proj_w: torch.Tensor,
     m_wm_w: torch.Tensor,
@@ -2858,6 +2861,7 @@ def _litetree_fork_hidden(
 
 @_litetree_fork_hidden.register_fake
 def _fake_litetree_fork_hidden(
+    dependencies,
     hidden, wh_proj_w, m_wm_w, g_w, gh_w, mlp0_h_w_t, mlp0_pos_t, mlp0_bias,
     h_norm_buf, hp_raw_buf, hp_buf, m_wm_buf, g_mix, gh_hp, mlp_h_term,
     bf16_projections, stream_handle,
@@ -3333,6 +3337,7 @@ class PreparedLiteTreeScorer:
         mk_fp8_d0 = bool(compute_mk_d0 and vp_shortlist.fp8)
 
         _litetree_fork_root(
+            list(anchors),
             roots64,
             self.embed_weight,
             wu_proj,
@@ -3446,6 +3451,7 @@ class PreparedLiteTreeScorer:
         gh_hp = torch.empty((batch, depth, r), dtype=torch.float32, device=device)
         mlp_h_term = torch.empty((batch, depth, mlp_dim), dtype=torch.float32, device=device)
         _litetree_fork_hidden(
+            list(anchors),
             hidden_c,
             wh_proj,
             self._m_wm,

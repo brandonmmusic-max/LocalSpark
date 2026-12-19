@@ -361,33 +361,37 @@ def render_throughput_scaling(bench: dict) -> None:
     labels = ["C=1", "C=4", "C=8", "C=16", "C=64"]
     ls_0k = [d0[c]["localspark"]["tok_per_s"] for c in concs]
     nd_0k = [d0[c]["native_dspark"]["tok_per_s"] for c in concs]
-    ls_32k = [d32[c]["localspark"]["tok_per_s"] for c in concs]
-    nd_32k = [d32[c]["native_dspark"]["tok_per_s"] for c in concs]
 
-    x0, w, y0, h, ymax = 64.0, 472.0, 266.0, 224.0, 3800.0
-
-    def pts_for(vals):
-        return [(x0 + i * (w / (len(vals) - 1)), y0 - (v / ymax) * h, v) for i, v in enumerate(vals)]
-
-    def ppath(pts):
-        return " ".join(("M" if i == 0 else "L") + f" {x:.1f},{y:.1f}" for i, (x, y, _) in enumerate(pts))
-
-    p_ls0, p_nd0 = pts_for(ls_0k), pts_for(nd_0k)
-    p_ls32, p_nd32 = pts_for(ls_32k), pts_for(nd_32k)
-
+    # Left panel: Grouped Vertical Columns (LocalSpark Emerald vs Native DSpark Warm Amber)
+    # so BOTH series are unmistakably visible side-by-side at every concurrency.
+    x0, w, y0, h, ymax = 56.0, 488.0, 260.0, 214.0, 3900.0
     grid = []
     for yv in [0, 1000, 2000, 3000, 3500]:
         yy = y0 - (yv / ymax) * h
-        grid.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+w}" y2="{yy:.1f}" stroke="rgba(148,163,184,0.13)" stroke-dasharray="3 4"/>')
-        grid.append(f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" fill="#64748b" font-size="10.2" font-family="monospace">{yv:,}</text>')
-    for i, lbl in enumerate(labels):
-        xx = x0 + i * (w / (len(labels) - 1))
-        grid.append(f'<text x="{xx:.1f}" y="{y0+20:.1f}" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700" font-family="monospace">{lbl}</text>')
+        grid.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+w}" y2="{yy:.1f}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3 4"/>')
+        grid.append(f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" fill="#64748b" font-size="10" font-family="monospace">{yv:,}</text>')
 
-    dots = []
-    for pts, col, r in [(p_nd0, "#64748b", 3.5), (p_nd32, "#475569", 3.2), (p_ls32, "#38bdf8", 4.0), (p_ls0, "#34d399", 4.4)]:
-        for x, y, _ in pts:
-            dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{col}" stroke="#0b1120" stroke-width="1.2"/>')
+    col_svg = []
+    slot_w = w / len(concs)
+    bar_w = 27.0
+    gap = 5.0
+    for i, (ck, lbl, lsv, ndv) in enumerate(zip(concs, labels, ls_0k, nd_0k)):
+        cx = x0 + (i + 0.5) * slot_w
+        h_ls = max(6.0, (lsv / ymax) * h)
+        h_nd = max(6.0, (ndv / ymax) * h)
+        x_ls = cx - bar_w - gap / 2.0
+        x_nd = cx + gap / 2.0
+        y_ls = y0 - h_ls
+        y_nd = y0 - h_nd
+        pct = d0[ck]["delta_pct"]
+        col_svg.append(f'<rect x="{x_ls:.1f}" y="{y_ls:.1f}" width="{bar_w:.1f}" height="{h_ls:.1f}" rx="4" fill="url(#colLS)"/>')
+        col_svg.append(f'<rect x="{x_nd:.1f}" y="{y_nd:.1f}" width="{bar_w:.1f}" height="{h_nd:.1f}" rx="4" fill="url(#colND)"/>')
+        top_y = min(y_ls, y_nd)
+        p_col = "#34d399" if pct >= 0 else "#fbbf24"
+        col_svg.append(f'<text x="{cx:.1f}" y="{top_y-22:.1f}" text-anchor="middle" fill="{p_col}" font-size="10" font-weight="800" font-family="monospace">{pct:+.2f}%</text>')
+        col_svg.append(f'<text x="{x_ls+bar_w/2:.1f}" y="{y_ls-6:.1f}" text-anchor="middle" fill="#6ee7b7" font-size="9.2" font-weight="800" font-family="monospace">{lsv:,.0f}</text>')
+        col_svg.append(f'<text x="{x_nd+bar_w/2:.1f}" y="{y_nd-6:.1f}" text-anchor="middle" fill="#fcd34d" font-size="9.2" font-weight="700" font-family="monospace">{ndv:,.0f}</text>')
+        col_svg.append(f'<text x="{cx:.1f}" y="{y0+18:.1f}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="800" font-family="monospace">{lbl}</text>')
 
     # Right panel: 10-cell 0K & 32K direct bar pairs + exact delta
     rows_spec = [
@@ -404,7 +408,7 @@ def render_throughput_scaling(bench: dict) -> None:
     ]
     r_svg = []
     for idx, (lbl, cell, denom) in enumerate(rows_spec):
-        y = 10 + idx * 33 + (8 if idx >= 5 else 0)
+        y = 8 + idx * 32 + (8 if idx >= 5 else 0)
         if idx == 5:
             r_svg.append(f'<line x1="4" y1="{y-5}" x2="556" y2="{y-5}" stroke="rgba(148,163,184,0.24)"/>')
         lsv = cell["localspark"]["tok_per_s"]
@@ -416,12 +420,12 @@ def render_throughput_scaling(bench: dict) -> None:
         w_nd = (ndv / denom) * bw
         fill = "url(#scG)" if idx < 5 else "url(#scB)"
         r_svg.append(f'<text x="4" y="{y+16}" fill="#e2e8f0" font-size="10.8" font-weight="800" font-family="monospace">{lbl}</text>')
-        r_svg.append(f'<rect x="{bx0}" y="{y+1}" width="{w_ls:.1f}" height="11" rx="3" fill="{fill}"/>')
-        r_svg.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+10}" fill="#f8fafc" font-size="9.8" font-weight="800" font-family="monospace">{lsv:,.1f}</text>')
-        r_svg.append(f'<rect x="{bx0}" y="{y+14}" width="{w_nd:.1f}" height="9" rx="3" fill="#334155"/>')
-        r_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+22}" fill="#94a3b8" font-size="9.2" font-family="monospace">{ndv:,.1f}</text>')
-        d_col = "#34d399" if dt >= 0 else "#94a3b8"
-        r_svg.append(f'<text x="556" y="{y+16}" text-anchor="end" fill="{d_col}" font-size="10.3" font-weight="800" font-family="monospace">{dt:+.1f} ({pct:+.2f}%)</text>')
+        r_svg.append(f'<rect x="{bx0}" y="{y+1}" width="{w_ls:.1f}" height="10.5" rx="3" fill="{fill}"/>')
+        r_svg.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+9.8}" fill="#f8fafc" font-size="9.6" font-weight="800" font-family="monospace">{lsv:,.1f}</text>')
+        r_svg.append(f'<rect x="{bx0}" y="{y+13.5}" width="{w_nd:.1f}" height="9.5" rx="3" fill="url(#ndBar)"/>')
+        r_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+21.8}" fill="#fcd34d" font-size="9.2" font-weight="700" font-family="monospace">{ndv:,.1f}</text>')
+        d_col = "#34d399" if dt >= 0 else "#fbbf24"
+        r_svg.append(f'<text x="556" y="{y+16}" text-anchor="end" fill="{d_col}" font-size="10.2" font-weight="800" font-family="monospace">{dt:+.1f} ({pct:+.2f}%)</text>')
 
     hw = bench["headline_wins"]
     html = f"""<!doctype html><html><head><meta charset="utf-8"><style>{BASE_CSS}
@@ -439,41 +443,42 @@ def render_throughput_scaling(bench: dict) -> None:
       <div class="kpi-strip">
         <div class="kpi"><div class="k-lbl">0K C=1 Decode</div><div class="k-val">{d0['c1']['localspark']['tok_per_s']:.1f} t/s</div><div class="k-sub">vs Native {d0['c1']['native_dspark']['tok_per_s']:.1f} ({d0['c1']['delta_pct']:+.2f}%) · AL {d0['c1']['localspark']['accept_length']:.2f}</div></div>
         <div class="kpi"><div class="k-lbl">32K C=1 Decode</div><div class="k-val c">{d32['c1']['localspark']['tok_per_s']:.1f} t/s</div><div class="k-sub">vs Native {d32['c1']['native_dspark']['tok_per_s']:.1f} ({d32['c1']['delta_pct']:+.2f}%) · +19 µs b1_w8</div></div>
-        <div class="kpi"><div class="k-lbl">0K C=16 / C=8 Gain</div><div class="k-val">+46.3 / +34.2</div><div class="k-sub">1,875.3 vs 1,829.0 · 1,339.4 vs 1,305.3</div></div>
+        <div class="kpi"><div class="k-lbl">0K C=16 / C=8 Gain</div><div class="k-val">+46.3 / +34.1</div><div class="k-sub">1,875.3 vs 1,829.0 · 1,339.4 vs 1,305.3</div></div>
         <div class="kpi"><div class="k-lbl">0K / 32K C=64 Peak</div><div class="k-val c">3,517 / 3,461</div><div class="k-sub">Higher AL &amp; AR than Native (within 0.2-0.3%)</div></div>
       </div>
 
       <div class="grid2">
         <div class="card">
-          <div class="card-title"><span>0K &amp; 32K Aggregate Decode Scaling (C=1 to C=64)</span><span class="pill">Same v0.7.7 Stack</span></div>
-          <svg viewBox="0 0 564 312" style="width:100%;height:332px;">
+          <div class="card-title"><span>0K Side-by-Side Scaling: LocalSpark vs Native DSpark</span><span class="pill">Same v0.7.7 Stack</span></div>
+          <svg viewBox="0 0 564 294" style="width:100%;height:316px;">
+            <defs>
+              <linearGradient id="colLS" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#0ea5e9"/></linearGradient>
+              <linearGradient id="colND" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/></linearGradient>
+            </defs>
             {"".join(grid)}
-            <path d="{ppath(p_nd32)}" fill="none" stroke="#475569" stroke-width="2" stroke-dasharray="4 4"/>
-            <path d="{ppath(p_nd0)}" fill="none" stroke="#64748b" stroke-width="2.2" stroke-dasharray="6 4"/>
-            <path d="{ppath(p_ls32)}" fill="none" stroke="#38bdf8" stroke-width="2.8"/>
-            <path d="{ppath(p_ls0)}" fill="none" stroke="#34d399" stroke-width="3.2"/>
-            {"".join(dots)}
-            <text x="{p_ls0[-1][0]-14:.1f}" y="{p_ls0[-1][1]-14:.1f}" text-anchor="end" fill="#6ee7b7" font-size="11" font-weight="800" font-family="monospace">0K LocalSpark: {ls_0k[-1]:,.1f} t/s</text>
-            <text x="{p_ls32[-1][0]-48:.1f}" y="{p_ls32[-1][1]+12:.1f}" text-anchor="end" fill="#7dd3fc" font-size="10.6" font-weight="700" font-family="monospace">32K LocalSpark: {ls_32k[-1]:,.1f} t/s</text>
-            <text x="{p_ls0[3][0]-14:.1f}" y="{p_ls0[3][1]-14:.1f}" text-anchor="end" fill="#6ee7b7" font-size="10.2" font-weight="700" font-family="monospace">C=16: +46.3 t/s</text>
-            <text x="{p_ls0[0][0]+2:.1f}" y="{p_ls0[0][1]-46:.1f}" fill="#6ee7b7" font-size="10.2" font-weight="700" font-family="monospace">C=1: +10.9 (+2.5%)</text>
+            {"".join(col_svg)}
           </svg>
           <div class="legend">
-            <span><i class="sw" style="background:#34d399;"></i>LocalSpark 0K</span>
-            <span><i class="sw" style="background:#38bdf8;"></i>LocalSpark 32K</span>
-            <span><i class="sw" style="background:#64748b;"></i>Native DSpark 0K/32K (dashed)</span>
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark (v0.7.7)</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (v0.7.7)</span>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title"><span>Per-Cell Head-to-Head Throughput &amp; Delta (tok/s)</span><span class="pill cyan">6 Wins · 4 Ties &lt;0.55%</span></div>
-          <svg viewBox="0 0 562 352" style="width:100%;height:352px;">
+          <div class="card-title"><span>0K &amp; 32K Head-to-Head Throughput &amp; Delta (tok/s)</span><span class="pill cyan">6 Wins · 4 Ties &lt;0.55%</span></div>
+          <svg viewBox="0 0 562 338" style="width:100%;height:326px;">
             <defs>
               <linearGradient id="scG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#6ee7b7"/></linearGradient>
               <linearGradient id="scB" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+              <linearGradient id="ndBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
             </defs>
             {"".join(r_svg)}
           </svg>
+          <div class="legend">
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark 0K</span>
+            <span><i class="sw" style="background:#38bdf8;height:9px;"></i>LocalSpark 32K</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (Amber)</span>
+          </div>
         </div>
       </div>
 
@@ -520,9 +525,9 @@ def render_long_context_scaling(bench: dict) -> None:
         rows.append(f'<text x="4" y="{y+16}" fill="#e2e8f0" font-size="10.6" font-weight="800" font-family="monospace">{lbl}</text>')
         rows.append(f'<rect x="{bx0}" y="{y+1}" width="{w_ls:.1f}" height="11" rx="3" fill="{fill}"/>')
         rows.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+10}" fill="#f8fafc" font-size="9.8" font-weight="800" font-family="monospace">{lsv:,.1f}</text>')
-        rows.append(f'<rect x="{bx0}" y="{y+14}" width="{w_nd:.1f}" height="9" rx="3" fill="#334155"/>')
-        rows.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+22}" fill="#94a3b8" font-size="9.2" font-family="monospace">{ndv:,.1f}</text>')
-        d_col = "#34d399" if dt >= 0 else "#94a3b8"
+        rows.append(f'<rect x="{bx0}" y="{y+14}" width="{w_nd:.1f}" height="9.5" rx="3" fill="url(#ndA)"/>')
+        rows.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+22}" fill="#fcd34d" font-size="9.2" font-weight="700" font-family="monospace">{ndv:,.1f}</text>')
+        d_col = "#34d399" if dt >= 0 else "#fbbf24"
         rows.append(f'<text x="556" y="{y+16}" text-anchor="end" fill="{d_col}" font-size="10.2" font-weight="800" font-family="monospace">{dt:+.1f} ({pct:+.2f}%)</text>')
 
     # Right top: 8K-128K cold prefill bars; Right bottom: 256K graph latency advantage
@@ -540,9 +545,9 @@ def render_long_context_scaling(bench: dict) -> None:
         pf_svg.append(f'<text x="4" y="{y+16}" fill="#e2e8f0" font-size="10.8" font-weight="800" font-family="monospace">{lbl}</text>')
         pf_svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w_ls:.1f}" height="11" rx="3" fill="url(#lcP)"/>')
         pf_svg.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+11}" fill="#ddd6fe" font-size="9.8" font-weight="800" font-family="monospace">{lsv:,.0f} ({ttft:.3f}s)</text>')
-        pf_svg.append(f'<rect x="{bx0}" y="{y+15}" width="{w_nd:.1f}" height="9" rx="3" fill="#334155"/>')
-        pf_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+23}" fill="#94a3b8" font-size="9.2" font-family="monospace">{ndv:,.0f}</text>')
-        d_col = "#34d399" if pct >= 0 else "#94a3b8"
+        pf_svg.append(f'<rect x="{bx0}" y="{y+15}" width="{w_nd:.1f}" height="9.5" rx="3" fill="url(#ndA2)"/>')
+        pf_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+23}" fill="#fcd34d" font-size="9.2" font-weight="700" font-family="monospace">{ndv:,.0f}</text>')
+        d_col = "#34d399" if pct >= 0 else "#fbbf24"
         pf_svg.append(f'<text x="548" y="{y+16}" text-anchor="end" fill="{d_col}" font-size="10.2" font-weight="800" font-family="monospace">{pct:+.2f}%</text>')
 
     lat_svg = []
@@ -564,8 +569,8 @@ def render_long_context_scaling(bench: dict) -> None:
         lat_svg.append(f'<text x="4" y="{y+16}" fill="#e2e8f0" font-size="10.6" font-weight="800" font-family="monospace">{lbl}</text>')
         lat_svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w_ls:.1f}" height="11" rx="3" fill="url(#lcG)"/>')
         lat_svg.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+11}" fill="#6ee7b7" font-size="9.8" font-weight="800" font-family="monospace">{lms:.3f} ms</text>')
-        lat_svg.append(f'<rect x="{bx0}" y="{y+15}" width="{w_nd:.1f}" height="9" rx="3" fill="#334155"/>')
-        lat_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+23}" fill="#94a3b8" font-size="9.2" font-family="monospace">{nms:.3f} ms</text>')
+        lat_svg.append(f'<rect x="{bx0}" y="{y+15}" width="{w_nd:.1f}" height="9.5" rx="3" fill="url(#ndA2)"/>')
+        lat_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+23}" fill="#fcd34d" font-size="9.2" font-weight="700" font-family="monospace">{nms:.3f} ms</text>')
         d_col = "#34d399" if dms <= 0 else "#fbbf24"
         lat_svg.append(f'<text x="548" y="{y+16}" text-anchor="end" fill="{d_col}" font-size="10.2" font-weight="800" font-family="monospace">{dms:+.3f} ms</text>')
 
@@ -591,21 +596,28 @@ def render_long_context_scaling(bench: dict) -> None:
       <div class="grid2">
         <div class="card">
           <div class="card-title"><span>128K &amp; 256K Decode Throughput (C=1 to C=32)</span><span class="pill">6/10 Long-Ctx Wins</span></div>
-          <svg viewBox="0 0 562 352" style="width:100%;height:352px;">
+          <svg viewBox="0 0 562 344" style="width:100%;height:326px;">
             <defs>
               <linearGradient id="lcC" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
               <linearGradient id="lcG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#6ee7b7"/></linearGradient>
+              <linearGradient id="ndA" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
             </defs>
             {"".join(rows)}
           </svg>
+          <div class="legend">
+            <span><i class="sw" style="background:#38bdf8;height:9px;"></i>LocalSpark 128K</span>
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark 256K</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (Amber)</span>
+          </div>
         </div>
 
         <div class="card">
           <div class="card-title"><span>Cold Prefill (8K-128K) &amp; 256K Graph Latency</span><span class="pill purple">Zero Prefill Overhead</span></div>
-          <svg viewBox="0 0 554 342" style="width:100%;height:352px;">
+          <svg viewBox="0 0 554 334" style="width:100%;height:326px;">
             <defs>
               <linearGradient id="lcP" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#c4b5fd"/></linearGradient>
               <linearGradient id="lcG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#6ee7b7"/></linearGradient>
+              <linearGradient id="ndA2" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
             </defs>
             <text x="4" y="8" fill="#94a3b8" font-size="10.2" font-weight="700">COLD PREFILL THROUGHPUT (CLIENT TOK/S &amp; TTFT)</text>
             {"".join(pf_svg)}
@@ -613,6 +625,11 @@ def render_long_context_scaling(bench: dict) -> None:
             <text x="4" y="180" fill="#94a3b8" font-size="10.2" font-weight="700">256K CONTEXT PER-GRAPH GPU LATENCY (MS/GRAPH, LOWER IS FASTER)</text>
             {"".join(lat_svg)}
           </svg>
+          <div class="legend">
+            <span><i class="sw" style="background:#a78bfa;height:9px;"></i>LocalSpark Prefill</span>
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark Latency</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (Amber)</span>
+          </div>
         </div>
       </div>
 
@@ -650,8 +667,8 @@ def render_heldout_evals(bench: dict) -> None:
         bars.append(f'<text x="4" y="{y+30}" fill="#94a3b8" font-size="9.8" font-family="monospace">AR {lar:.1f}% vs {nar:.1f}%</text>')
         bars.append(f'<rect x="{bx0}" y="{y+2}" width="{w_ls:.1f}" height="15" rx="4" fill="url(#heG)"/>')
         bars.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+13.5}" fill="#6ee7b7" font-size="10.8" font-weight="800" font-family="monospace">{lsv:,.1f}</text>')
-        bars.append(f'<rect x="{bx0}" y="{y+21}" width="{w_nd:.1f}" height="12" rx="3" fill="#334155"/>')
-        bars.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+31}" fill="#94a3b8" font-size="10" font-family="monospace">{ndv:,.1f}</text>')
+        bars.append(f'<rect x="{bx0}" y="{y+21}" width="{w_nd:.1f}" height="12" rx="3" fill="url(#heND)"/>')
+        bars.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+31}" fill="#fcd34d" font-size="10" font-weight="700" font-family="monospace">{ndv:,.1f}</text>')
         d_col = "#34d399" if dt >= 0 else "#fbbf24"
         bars.append(f'<text x="556" y="{y+22}" text-anchor="end" fill="{d_col}" font-size="10.8" font-weight="800" font-family="monospace">{dt:+.1f} ({pct:+.2f}%)</text>')
 
@@ -680,9 +697,12 @@ def render_heldout_evals(bench: dict) -> None:
         grid.append(f'<text x="{xx:.1f}" y="274" text-anchor="middle" fill="#cbd5e1" font-size="11.2" font-weight="700" font-family="monospace">Depth {i+1}</text>')
 
     dots = []
-    for pts, col in [(p_c1_ls, "#34d399"), (p_c1_nd, "#64748b"), (p_c60_ls, "#38bdf8"), (p_c60_nd, "#94a3b8")]:
+    for pts, col in [(p_c1_ls, "#34d399"), (p_c60_ls, "#38bdf8")]:
         for x, y, _ in pts:
-            dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.8" fill="{col}" stroke="#0b1120" stroke-width="1.2"/>')
+            dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.0" fill="{col}" stroke="#0b1120" stroke-width="1.2"/>')
+    for pts, col in [(p_c1_nd, "#f59e0b"), (p_c60_nd, "#fb923c")]:
+        for x, y, _ in pts:
+            dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.2" fill="none" stroke="{col}" stroke-width="1.9"/>')
 
     html = f"""<!doctype html><html><head><meta charset="utf-8"><style>{BASE_CSS}
     body {{ width: 1280px; height: 740px; overflow: hidden; }}
@@ -707,12 +727,15 @@ def render_heldout_evals(bench: dict) -> None:
         <div class="card">
           <div class="card-title"><span>Head-to-Head Throughput &amp; Raw Draft Acceptance</span><span class="pill">5/5 AR Wins</span></div>
           <svg viewBox="0 0 562 332" style="width:100%;height:338px;">
-            <defs><linearGradient id="heG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#34d399"/></linearGradient></defs>
+            <defs>
+              <linearGradient id="heG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+              <linearGradient id="heND" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+            </defs>
             {"".join(bars)}
           </svg>
           <div class="legend">
-            <span><i class="sw" style="background:linear-gradient(90deg,#0ea5e9,#34d399);height:8px;"></i>LocalSpark (v0.7.7)</span>
-            <span><i class="sw" style="background:#334155;height:8px;"></i>Native DSpark (v0.7.7)</span>
+            <span><i class="sw" style="background:linear-gradient(90deg,#0ea5e9,#34d399);height:9px;"></i>LocalSpark (v0.7.7)</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (v0.7.7)</span>
           </div>
         </div>
 
@@ -720,20 +743,20 @@ def render_heldout_evals(bench: dict) -> None:
           <div class="card-title"><span>Per-Depth Cumulative Survival S_vr(1..5)</span><span class="pill cyan">Higher S_vr(1) on 5/5 Suites</span></div>
           <svg viewBox="0 0 564 292" style="width:100%;height:318px;">
             {"".join(grid)}
-            <path d="{ppath(p_c1_nd)}" fill="none" stroke="#64748b" stroke-width="2.2" stroke-dasharray="5 4"/>
-            <path d="{ppath(p_c60_nd)}" fill="none" stroke="#94a3b8" stroke-width="2.0" stroke-dasharray="5 4"/>
             <path d="{ppath(p_c60_ls)}" fill="none" stroke="#38bdf8" stroke-width="2.8"/>
             <path d="{ppath(p_c1_ls)}" fill="none" stroke="#34d399" stroke-width="3.2"/>
+            <path d="{ppath(p_c1_nd)}" fill="none" stroke="#f59e0b" stroke-width="2.3" stroke-dasharray="6 4"/>
+            <path d="{ppath(p_c60_nd)}" fill="none" stroke="#fb923c" stroke-width="2.1" stroke-dasharray="4 4"/>
             {"".join(dots)}
             <text x="64" y="{p_c1_ls[0][1]-11:.1f}" fill="#34d399" font-size="10.8" font-weight="800" font-family="monospace">LS C=1: {c1_ls[0]:.1f}%</text>
-            <text x="160" y="{p_c1_nd[0][1]-2:.1f}" fill="#94a3b8" font-size="10.2" font-family="monospace">ND C=1: {c1_nd[0]:.1f}%</text>
+            <text x="160" y="{p_c1_nd[0][1]-2:.1f}" fill="#fbbf24" font-size="10.4" font-weight="700" font-family="monospace">ND C=1: {c1_nd[0]:.1f}%</text>
             <text x="508" y="{p_c60_ls[-1][1]+3:.1f}" fill="#38bdf8" font-size="10.6" font-weight="800" font-family="monospace">{c60_ls[-1]:.1f}%</text>
             <text x="508" y="{p_c1_ls[-1][1]+12:.1f}" fill="#34d399" font-size="10.4" font-weight="700" font-family="monospace">{c1_ls[-1]:.1f}%</text>
           </svg>
           <div class="legend">
             <span><i class="sw" style="background:#34d399;"></i>LocalSpark eval_60 C=1</span>
             <span><i class="sw" style="background:#38bdf8;"></i>LocalSpark eval_210 C=60</span>
-            <span><i class="sw" style="background:#64748b;"></i>Native DSpark (dashed)</span>
+            <span><i class="sw" style="background:#f59e0b;"></i>Native DSpark (amber dashed)</span>
           </div>
         </div>
       </div>
@@ -771,8 +794,8 @@ def render_latency_engineering(bench: dict) -> None:
         left_svg.append(f'<text x="4" y="{y+18}" fill="#e2e8f0" font-size="10.8" font-weight="800">{lbl}</text>')
         left_svg.append(f'<rect x="{bx0}" y="{y+3}" width="{w_ls:.1f}" height="14" rx="4" fill="url(#latG)"/>')
         left_svg.append(f'<text x="{bx0+w_ls+6:.1f}" y="{y+14}" fill="#6ee7b7" font-size="10.2" font-weight="800" font-family="monospace">{lms:.3f} ms</text>')
-        left_svg.append(f'<rect x="{bx0}" y="{y+20}" width="{w_nd:.1f}" height="11" rx="3" fill="#334155"/>')
-        left_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+29.5}" fill="#94a3b8" font-size="9.6" font-family="monospace">{nms:.3f} ms</text>')
+        left_svg.append(f'<rect x="{bx0}" y="{y+20}" width="{w_nd:.1f}" height="11" rx="3" fill="url(#latND)"/>')
+        left_svg.append(f'<text x="{bx0+w_nd+6:.1f}" y="{y+29.5}" fill="#fcd34d" font-size="9.6" font-weight="700" font-family="monospace">{nms:.3f} ms</text>')
         d_col = "#34d399" if dus <= 25 else "#fbbf24"
         d_txt = f"{dus:+.0f} µs" if abs(dus) < 1000 else f"{dus/1000:+.2f} ms"
         left_svg.append(f'<text x="556" y="{y+21}" text-anchor="end" fill="{d_col}" font-size="10.8" font-weight="800" font-family="monospace">{d_txt}</text>')
@@ -822,12 +845,15 @@ def render_latency_engineering(bench: dict) -> None:
         <div class="card">
           <div class="card-title"><span>Live v0.7.7 Per-Graph GPU Latency <span style="text-transform:none">(ms/graph)</span></span><span class="pill">Lower is Faster</span></div>
           <svg viewBox="0 0 562 340" style="width:100%;height:344px;">
-            <defs><linearGradient id="latG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#6ee7b7"/></linearGradient></defs>
+            <defs>
+              <linearGradient id="latG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#6ee7b7"/></linearGradient>
+              <linearGradient id="latND" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+            </defs>
             {"".join(left_svg)}
           </svg>
           <div class="legend">
-            <span><i class="sw" style="background:#34d399;height:8px;"></i>LocalSpark (v0.7.7)</span>
-            <span><i class="sw" style="background:#334155;height:8px;"></i>Native DSpark (v0.7.7)</span>
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark (v0.7.7)</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Native DSpark (v0.7.7)</span>
           </div>
         </div>
 

@@ -8,7 +8,7 @@ Training and distillation compute for this release was generously donated by **L
 
 Built with DeepSeek AI (`DeepSeek-V4.1-Flash-1214`), NVIDIA NVLabs (`SoloSpec`), NVIDIA Hyperflare (`NVIDIA/hyperflare-inference`), Local Inference Lab (`hyperflare-recipes` and `flashinfer`/`b12x`), Luke Alonso (`lukealonso`), Martin Vit (`voipmonitor`), NVIDIA Nemotron open post-training datasets, and compute donated by Lambda Labs. See [Credits](#credits) and [`CREDITS.md`](CREDITS.md).
 
-> **Release archive:** Signed Flare `gb202` checkpoint and model card live at [`brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE`](https://huggingface.co/brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE) (commit `2560824a819d728257d1c305cafddc03bb3accbc`, anonymously verified with `flare inspect` against an empty trust store). The initial December 15, 2026 release benchmarks, charts, and cards are archived intact under [`v1/`](v1/README.md).
+> **Release archive & generalizable recipe:** Signed Flare `gb202` checkpoint and model card live at [`brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE`](https://huggingface.co/brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE) (commit `2560824a819d728257d1c305cafddc03bb3accbc`, anonymously verified with `flare inspect` against an empty trust store). To adapt GlobalKVTap and dual-context online distillation to any other transformer whose MTP or draft head cannot read a global KV cache, see the standalone engineering guide [`docs/GLOBAL_KV_TAP_RECIPE.md`](docs/GLOBAL_KV_TAP_RECIPE.md) and self-contained PyTorch reference [`training/global_kv_tap_reference.py`](training/global_kv_tap_reference.py). The initial December 15, 2026 release benchmarks, charts, and cards are archived intact under [`v1/`](v1/README.md).
 
 ![LocalSpark Architecture and SM120 Pipeline](assets/localspark_architecture.png)
 
@@ -116,8 +116,8 @@ All distillation and LiteTree training ran on **8x NVIDIA H100 80GB SXM5** compu
 - `assets/`: Publication-grade 2x retina PNG charts (`localspark_architecture.png`, `throughput_scaling.png`, `long_context_scaling.png`, `heldout_eval_comparison.png`, `latency_engineering.png`, `training_dynamics.png`) and their headless-Chrome generator [`render_charts.py`](assets/render_charts.py).
 - `results/`: Machine-readable verified JSON datasets ([`benchmarks_summary.json`](results/benchmarks_summary.json), [`training_curves.json`](results/training_curves.json)).
 - `hf_card/`: Published Hugging Face `main` and `gb202` Flare model cards and verbatim [`CREDITS.md`](hf_card/CREDITS.md).
-- `docs/`: Long-form technical release article ([`twitter_article.md`](docs/twitter_article.md)).
-- `training/`: Prompt builder, online rollout generator, MTP + GlobalKVTap trainer, LiteTree trainer, loss/carry kernels, FP8 merger, and evaluation harnesses.
+- `docs/`: Generalizable architecture and training recipe for porting GlobalKVTap to other models ([`GLOBAL_KV_TAP_RECIPE.md`](docs/GLOBAL_KV_TAP_RECIPE.md)) and long-form technical release article ([`twitter_article.md`](docs/twitter_article.md)).
+- `training/`: Self-contained model-agnostic GlobalKVTap + dual-context distillation PyTorch reference ([`global_kv_tap_reference.py`](training/global_kv_tap_reference.py)), prompt builder, online rollout generator, MTP + GlobalKVTap trainer, LiteTree trainer, loss/carry kernels, FP8 merger, and evaluation harnesses.
 - `kernels/`: Upstream commit pins, SM120 kernel patches, standalone LocalSpark recipe components, and CUDA unit tests.
 - `data/`: Stratified 60-prompt held-out suite (`eval_60_stratified.jsonl`) and corpus recipe (`CORPUS_RECIPE.md`).
 - `v1/`: Complete archived December 15, 2026 initial release (`v1/README.md`, `v1/assets/`, `v1/results/`, `v1/hf_card/`).

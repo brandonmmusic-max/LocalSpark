@@ -1,0 +1,13 @@
+LocalSpark
+Copyright 2026 Brandon M. Music / Local Inference Lab
+
+This repository includes training scripts, evaluation harnesses, unified patches,
+and SM120 Blackwell kernel extensions developed for DeepSeek-V4.1-Flash-1214 on
+Hyperflare (Flare).
+
+Third-party attributions:
+1. DeepSeek-V4.1-Flash-1214 (DeepSeek AI, MIT License)
+2. NVIDIA SoloSpec (NVIDIA NVLabs, MIT License, github.com/NVlabs/SoloSpec)
+3. Hyperflare (NVIDIA/hyperflare-inference, Apache-2.0)
+4. Local Inference Lab hyperflare-recipes and b12x / FlashInfer extensions (Apache-2.0)
+5. NVIDIA Nemotron Post-Training Dataset v2 and Nemotron-Cascade-2 SFT/RL prompt datasets

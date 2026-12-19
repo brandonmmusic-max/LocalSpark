@@ -1,459 +1,2630 @@
 {
+  "schema_version": "2.0",
+  "release_date": "2026-12-19",
   "hardware": {
-    "gpus": "4x NVIDIA RTX PRO 6000 Blackwell (SM120 / gb202, 96 GiB VRAM each, TP4 PCIe RO=1)",
-    "power_limits": "GPUs 0, 2 Max-Q at 300 W; GPUs 1, 4 Workstation Edition at 450 W",
-    "kv_cache_tokens": 21175296,
-    "vram_loaded_gib_per_gpu": 76.61,
-    "graphs_per_rank": 135,
-    "engram_storage": "host RAM (~189 GiB)",
-    "sampling_default": "temperature=1.0, top_p=1.0"
+    "gpus": "4x NVIDIA RTX PRO 6000 Blackwell (gb202, SM120, 96 GiB each; GPUs 0 & 2 Max-Q 300 W, GPUs 1 & 4 Workstation 450 W)",
+    "interconnect": "PCIe P2P with Relaxed Ordering (RO=1)",
+    "host_engram_ram_gib": 189,
+    "loaded_vram_per_gpu_gib": 75.27,
+    "pooled_kv_cache_tokens": 22174208,
+    "captured_graphs_per_rank": 137,
+    "sm120_decode_pdl_graphs_per_rank": 73,
+    "cold_boot_seconds": 58.5
   },
-  "cold_prefill_tok_s": {
-    "8k": {
-      "wall": 46191,
-      "gpu": 48402
+  "software_stack": {
+    "runtime": "Hyperflare (Flare) v0.7.7 (NVIDIA/hyperflare-inference main e6ec8ebc + occupancy-guarded cost model c8566a6c)",
+    "kernels": "flashinfer / b12x SM120 (local-inference-lab/flashinfer main b0e67f2f8 + TP-consensus autotuning & SM120 fusions b617513ae)",
+    "recipes": "hyperflare-recipes (local-inference-lab/hyperflare-recipes main 62f71150 + LocalSpark SM120 optimizations 33b8fa3b)",
+    "sampling": "Default temperature=1.0, top_p=1.0, --mtp-draft-tokens 7 --mtp-adaptive-verification (alpha=1.0)",
+    "training_compute": "Lambda Labs donated 8x NVIDIA H100 80GB SXM5"
+  },
+  "huggingface_release": {
+    "repo": "brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE",
+    "gb202_commit": "2560824a819d728257d1c305cafddc03bb3accbc",
+    "core_sha256": "fdcee715e2861aad4cf4c5d36842c2b2d18fb30000bac3d401f991e8b607b835",
+    "anonymous_verified": true,
+    "verified_v077": true,
+    "verified_stock": true
+  },
+  "headline_wins": {
+    "total_decode_and_heldout_cells": 25,
+    "throughput_wins": 16,
+    "accept_length_wins": 17,
+    "depth1_survival_wins": 18,
+    "raw_acceptance_wins": 14,
+    "heldout_raw_acceptance_wins": 5,
+    "decode_256k_throughput_wins": 4,
+    "prefill_wins": 3
+  },
+  "prefill_8k_to_128k": {
+    "8192": {
+      "localspark_client_tok_s": 47324.0,
+      "native_client_tok_s": 47428.0,
+      "localspark_gpu_tok_s": 49865.0,
+      "native_gpu_tok_s": 50164.0,
+      "localspark_ttft_s": 0.173,
+      "native_ttft_s": 0.173,
+      "delta_pct": -0.22
+    },
+    "32768": {
+      "localspark_client_tok_s": 60937.0,
+      "native_client_tok_s": 60823.0,
+      "localspark_gpu_tok_s": 62178.0,
+      "native_gpu_tok_s": 62095.0,
+      "localspark_ttft_s": 0.538,
+      "native_ttft_s": 0.539,
+      "delta_pct": 0.19
+    },
+    "65536": {
+      "localspark_client_tok_s": 62760.0,
+      "native_client_tok_s": 62569.0,
+      "localspark_gpu_tok_s": 63599.0,
+      "native_gpu_tok_s": 63361.0,
+      "localspark_ttft_s": 1.044,
+      "native_ttft_s": 1.047,
+      "delta_pct": 0.31
+    },
+    "131072": {
+      "localspark_client_tok_s": 63125.0,
+      "native_client_tok_s": 63104.0,
+      "localspark_gpu_tok_s": 63720.0,
+      "native_gpu_tok_s": 63702.0,
+      "localspark_ttft_s": 2.076,
+      "native_ttft_s": 2.077,
+      "delta_pct": 0.03
+    }
+  },
+  "decode_scaling": {
+    "0k": {
+      "c1": {
+        "localspark": {
+          "tok_per_s": 450.04,
+          "gpu_tok_per_s": 450.75,
+          "accept_length": 2.4286,
+          "raw_acceptance_pct": 51.55,
+          "ms_per_graph": 5.3863,
+          "tokens_per_graph": 2.428,
+          "offered_per_graph": 2.77,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 71.57,
+            "2": 45.21,
+            "3": 15.39,
+            "4": 2.82,
+            "5": 0.64,
+            "6": 0.02,
+            "7": 0.0
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 6088,
+              "ms_per_graph": 5.2693,
+              "tokens_per_graph": 2.325,
+              "offered_per_graph": 2.607
+            },
+            "b1_w6": {
+              "rounds": 328,
+              "ms_per_graph": 6.0113,
+              "tokens_per_graph": 2.942,
+              "offered_per_graph": 3.232
+            },
+            "b1_w1": {
+              "rounds": 3,
+              "ms_per_graph": 3.8799,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 439.16,
+          "gpu_tok_per_s": 439.91,
+          "accept_length": 2.2826,
+          "raw_acceptance_pct": 52.06,
+          "ms_per_graph": 5.1873,
+          "tokens_per_graph": 2.282,
+          "offered_per_graph": 2.462,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 70.5,
+            "2": 43.57,
+            "3": 10.26,
+            "4": 0.58,
+            "5": 0.12,
+            "6": 0.03,
+            "7": 0.0
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 6568,
+              "ms_per_graph": 5.1845,
+              "tokens_per_graph": 2.25,
+              "offered_per_graph": 2.479
+            },
+            "b1_w1": {
+              "rounds": 3,
+              "ms_per_graph": 3.8548,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 10.88,
+        "delta_pct": 2.48
+      },
+      "c4": {
+        "localspark": {
+          "tok_per_s": 973.18,
+          "gpu_tok_per_s": 973.82,
+          "accept_length": 2.3762,
+          "raw_acceptance_pct": 57.73,
+          "ms_per_graph": 9.4876,
+          "tokens_per_graph": 9.239,
+          "offered_per_graph": 9.078,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 67.19,
+            "2": 36.63,
+            "3": 16.08,
+            "4": 5.09,
+            "5": 1.9,
+            "6": 0.57,
+            "7": 0.17
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2732,
+              "ms_per_graph": 9.3148,
+              "tokens_per_graph": 9.076,
+              "offered_per_graph": 8.876
+            },
+            "b1_w8": {
+              "rounds": 1549,
+              "ms_per_graph": 5.302,
+              "tokens_per_graph": 2.291,
+              "offered_per_graph": 2.662
+            },
+            "b1_w6": {
+              "rounds": 69,
+              "ms_per_graph": 5.9267,
+              "tokens_per_graph": 2.899,
+              "offered_per_graph": 2.971
+            },
+            "b2_w6": {
+              "rounds": 1,
+              "ms_per_graph": 8.7644,
+              "tokens_per_graph": 5.0,
+              "offered_per_graph": 7.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 978.49,
+          "gpu_tok_per_s": 979.12,
+          "accept_length": 2.3833,
+          "raw_acceptance_pct": 58.59,
+          "ms_per_graph": 9.4201,
+          "tokens_per_graph": 9.223,
+          "offered_per_graph": 8.922,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 68.24,
+            "2": 37.93,
+            "3": 16.45,
+            "4": 5.23,
+            "5": 1.92,
+            "6": 0.58,
+            "7": 0.1
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2731,
+              "ms_per_graph": 9.3062,
+              "tokens_per_graph": 9.144,
+              "offered_per_graph": 8.973
+            },
+            "b1_w8": {
+              "rounds": 1606,
+              "ms_per_graph": 5.3639,
+              "tokens_per_graph": 2.427,
+              "offered_per_graph": 2.949
+            },
+            "b2_w8": {
+              "rounds": 4,
+              "ms_per_graph": 8.7312,
+              "tokens_per_graph": 5.75,
+              "offered_per_graph": 9.5
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8226,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -5.31,
+        "delta_pct": -0.54
+      },
+      "c8": {
+        "localspark": {
+          "tok_per_s": 1339.41,
+          "gpu_tok_per_s": 1339.44,
+          "accept_length": 2.2973,
+          "raw_acceptance_pct": 69.04,
+          "ms_per_graph": 12.3046,
+          "tokens_per_graph": 16.481,
+          "offered_per_graph": 12.302,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 62.25,
+            "2": 29.23,
+            "3": 10.27,
+            "4": 2.97,
+            "5": 1.0,
+            "6": 0.38,
+            "7": 0.14
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 2092,
+              "ms_per_graph": 12.0464,
+              "tokens_per_graph": 16.315,
+              "offered_per_graph": 12.057
+            },
+            "b1_w8": {
+              "rounds": 1646,
+              "ms_per_graph": 5.2286,
+              "tokens_per_graph": 2.26,
+              "offered_per_graph": 2.49
+            },
+            "b6_w8": {
+              "rounds": 24,
+              "ms_per_graph": 11.4061,
+              "tokens_per_graph": 14.208,
+              "offered_per_graph": 14.75
+            },
+            "b1_w6": {
+              "rounds": 2,
+              "ms_per_graph": 6.2205,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 2.5
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1305.26,
+          "gpu_tok_per_s": 1305.55,
+          "accept_length": 2.2423,
+          "raw_acceptance_pct": 75.88,
+          "ms_per_graph": 11.1636,
+          "tokens_per_graph": 14.575,
+          "offered_per_graph": 8.697,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 55.56,
+            "2": 21.77,
+            "3": 5.57,
+            "4": 1.54,
+            "5": 0.38,
+            "6": 0.1,
+            "7": 0.03
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 2280,
+              "ms_per_graph": 10.8631,
+              "tokens_per_graph": 14.445,
+              "offered_per_graph": 8.343
+            },
+            "b1_w8": {
+              "rounds": 1701,
+              "ms_per_graph": 5.0602,
+              "tokens_per_graph": 2.183,
+              "offered_per_graph": 2.173
+            },
+            "b6_w8": {
+              "rounds": 53,
+              "ms_per_graph": 13.0084,
+              "tokens_per_graph": 15.226,
+              "offered_per_graph": 23.943
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8272,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 34.15,
+        "delta_pct": 2.62
+      },
+      "c16": {
+        "localspark": {
+          "tok_per_s": 1875.31,
+          "gpu_tok_per_s": 1875.34,
+          "accept_length": 2.2206,
+          "raw_acceptance_pct": 72.59,
+          "ms_per_graph": 16.5865,
+          "tokens_per_graph": 31.105,
+          "offered_per_graph": 20.809,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 60.12,
+            "2": 24.16,
+            "3": 7.17,
+            "4": 2.14,
+            "5": 0.58,
+            "6": 0.22,
+            "7": 0.07
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1661,
+              "ms_per_graph": 5.188,
+              "tokens_per_graph": 2.129,
+              "offered_per_graph": 2.418
+            },
+            "b16_w8": {
+              "rounds": 1568,
+              "ms_per_graph": 16.2424,
+              "tokens_per_graph": 30.887,
+              "offered_per_graph": 20.575
+            },
+            "b16_w1": {
+              "rounds": 1,
+              "ms_per_graph": 9.8263,
+              "tokens_per_graph": 16.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1829.02,
+          "gpu_tok_per_s": 1828.61,
+          "accept_length": 2.214,
+          "raw_acceptance_pct": 75.34,
+          "ms_per_graph": 15.8772,
+          "tokens_per_graph": 29.033,
+          "offered_per_graph": 17.299,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 55.0,
+            "2": 20.52,
+            "3": 5.42,
+            "4": 1.65,
+            "5": 0.5,
+            "6": 0.14,
+            "7": 0.06
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1662,
+              "ms_per_graph": 5.1807,
+              "tokens_per_graph": 2.179,
+              "offered_per_graph": 2.484
+            },
+            "b16_w8": {
+              "rounds": 1639,
+              "ms_per_graph": 15.5378,
+              "tokens_per_graph": 28.918,
+              "offered_per_graph": 17.21
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8801,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 46.29,
+        "delta_pct": 2.53
+      },
+      "c64": {
+        "localspark": {
+          "tok_per_s": 3517.3,
+          "gpu_tok_per_s": 3517.78,
+          "accept_length": 2.1657,
+          "raw_acceptance_pct": 76.76,
+          "ms_per_graph": 33.1906,
+          "tokens_per_graph": 116.757,
+          "offered_per_graph": 68.796,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 59.16,
+            "2": 23.41,
+            "3": 7.59,
+            "4": 2.69,
+            "5": 0.84,
+            "6": 0.33,
+            "7": 0.12
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1668,
+              "ms_per_graph": 5.0987,
+              "tokens_per_graph": 2.224,
+              "offered_per_graph": 2.161
+            },
+            "b64_w8": {
+              "rounds": 739,
+              "ms_per_graph": 33.9553,
+              "tokens_per_graph": 123.103,
+              "offered_per_graph": 82.805
+            },
+            "b1_w6": {
+              "rounds": 16,
+              "ms_per_graph": 5.859,
+              "tokens_per_graph": 3.688,
+              "offered_per_graph": 3.562
+            },
+            "b16_w8": {
+              "rounds": 9,
+              "ms_per_graph": 15.9741,
+              "tokens_per_graph": 51.667,
+              "offered_per_graph": 54.556
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 3528.89,
+          "gpu_tok_per_s": 3525.07,
+          "accept_length": 2.149,
+          "raw_acceptance_pct": 76.48,
+          "ms_per_graph": 32.5764,
+          "tokens_per_graph": 114.834,
+          "offered_per_graph": 66.603,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 56.32,
+            "2": 20.36,
+            "3": 5.76,
+            "4": 1.89,
+            "5": 0.62,
+            "6": 0.25,
+            "7": 0.06
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1662,
+              "ms_per_graph": 5.1762,
+              "tokens_per_graph": 2.285,
+              "offered_per_graph": 2.403
+            },
+            "b64_w8": {
+              "rounds": 774,
+              "ms_per_graph": 32.2871,
+              "tokens_per_graph": 117.107,
+              "offered_per_graph": 70.367
+            },
+            "b32_w8": {
+              "rounds": 6,
+              "ms_per_graph": 37.6668,
+              "tokens_per_graph": 90.167,
+              "offered_per_graph": 186.667
+            },
+            "b16_w8": {
+              "rounds": 3,
+              "ms_per_graph": 12.8188,
+              "tokens_per_graph": 44.333,
+              "offered_per_graph": 39.0
+            }
+          }
+        },
+        "delta_tok_per_s": -11.59,
+        "delta_pct": -0.33
+      }
     },
     "32k": {
-      "wall": 59924,
-      "gpu": 60971
-    },
-    "64k": {
-      "wall": 61165,
-      "gpu": 61870
+      "c1": {
+        "localspark": {
+          "tok_per_s": 449.03,
+          "gpu_tok_per_s": 449.76,
+          "accept_length": 2.4035,
+          "raw_acceptance_pct": 53.57,
+          "ms_per_graph": 5.3422,
+          "tokens_per_graph": 2.403,
+          "offered_per_graph": 2.619,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 71.52,
+            "2": 46.25,
+            "3": 12.45,
+            "4": 1.56,
+            "5": 0.35,
+            "6": 0.05,
+            "7": 0.05
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 5857,
+              "ms_per_graph": 5.2543,
+              "tokens_per_graph": 2.305,
+              "offered_per_graph": 2.46
+            },
+            "b1_w6": {
+              "rounds": 215,
+              "ms_per_graph": 6.0127,
+              "tokens_per_graph": 2.791,
+              "offered_per_graph": 3.149
+            },
+            "b1_w1": {
+              "rounds": 3,
+              "ms_per_graph": 3.8666,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 437.85,
+          "gpu_tok_per_s": 438.65,
+          "accept_length": 2.2855,
+          "raw_acceptance_pct": 52.13,
+          "ms_per_graph": 5.2103,
+          "tokens_per_graph": 2.285,
+          "offered_per_graph": 2.466,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 70.69,
+            "2": 44.24,
+            "3": 10.77,
+            "4": 2.74,
+            "5": 0.13,
+            "6": 0.08,
+            "7": 0.02
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 6131,
+              "ms_per_graph": 5.2352,
+              "tokens_per_graph": 2.286,
+              "offered_per_graph": 2.532
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8769,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 11.18,
+        "delta_pct": 2.55
+      },
+      "c4": {
+        "localspark": {
+          "tok_per_s": 985.81,
+          "gpu_tok_per_s": 986.26,
+          "accept_length": 2.3954,
+          "raw_acceptance_pct": 61.36,
+          "ms_per_graph": 9.3913,
+          "tokens_per_graph": 9.262,
+          "offered_per_graph": 8.579,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 67.67,
+            "2": 37.56,
+            "3": 15.65,
+            "4": 5.24,
+            "5": 1.57,
+            "6": 0.44,
+            "7": 0.07
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2621,
+              "ms_per_graph": 9.3102,
+              "tokens_per_graph": 9.172,
+              "offered_per_graph": 8.551
+            },
+            "b1_w8": {
+              "rounds": 1430,
+              "ms_per_graph": 5.2121,
+              "tokens_per_graph": 2.17,
+              "offered_per_graph": 2.356
+            },
+            "b1_w6": {
+              "rounds": 25,
+              "ms_per_graph": 5.9979,
+              "tokens_per_graph": 3.72,
+              "offered_per_graph": 3.56
+            },
+            "b2_w8": {
+              "rounds": 3,
+              "ms_per_graph": 7.7624,
+              "tokens_per_graph": 6.0,
+              "offered_per_graph": 6.667
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 962.57,
+          "gpu_tok_per_s": 963.05,
+          "accept_length": 2.3195,
+          "raw_acceptance_pct": 59.49,
+          "ms_per_graph": 9.3293,
+          "tokens_per_graph": 8.985,
+          "offered_per_graph": 8.38,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 66.83,
+            "2": 36.21,
+            "3": 14.3,
+            "4": 4.66,
+            "5": 1.42,
+            "6": 0.4,
+            "7": 0.1
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2641,
+              "ms_per_graph": 9.2541,
+              "tokens_per_graph": 8.934,
+              "offered_per_graph": 8.404
+            },
+            "b1_w8": {
+              "rounds": 1440,
+              "ms_per_graph": 5.2898,
+              "tokens_per_graph": 2.263,
+              "offered_per_graph": 2.695
+            },
+            "b2_w8": {
+              "rounds": 1,
+              "ms_per_graph": 10.1516,
+              "tokens_per_graph": 10.0,
+              "offered_per_graph": 14.0
+            }
+          }
+        },
+        "delta_tok_per_s": 23.24,
+        "delta_pct": 2.41
+      },
+      "c8": {
+        "localspark": {
+          "tok_per_s": 1305.09,
+          "gpu_tok_per_s": 1305.69,
+          "accept_length": 2.2761,
+          "raw_acceptance_pct": 67.73,
+          "ms_per_graph": 12.4293,
+          "tokens_per_graph": 16.229,
+          "offered_per_graph": 12.165,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.04,
+            "2": 30.44,
+            "3": 11.25,
+            "4": 3.31,
+            "5": 1.04,
+            "6": 0.3,
+            "7": 0.07
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1955,
+              "ms_per_graph": 12.3924,
+              "tokens_per_graph": 16.547,
+              "offered_per_graph": 12.959
+            },
+            "b1_w8": {
+              "rounds": 1331,
+              "ms_per_graph": 5.3151,
+              "tokens_per_graph": 2.307,
+              "offered_per_graph": 2.612
+            },
+            "b1_w6": {
+              "rounds": 90,
+              "ms_per_graph": 6.0094,
+              "tokens_per_graph": 3.189,
+              "offered_per_graph": 3.144
+            },
+            "b6_w8": {
+              "rounds": 18,
+              "ms_per_graph": 12.4347,
+              "tokens_per_graph": 13.0,
+              "offered_per_graph": 19.611
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1294.25,
+          "gpu_tok_per_s": 1294.85,
+          "accept_length": 2.221,
+          "raw_acceptance_pct": 65.48,
+          "ms_per_graph": 12.1113,
+          "tokens_per_graph": 15.682,
+          "offered_per_graph": 11.747,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 61.15,
+            "2": 28.86,
+            "3": 10.66,
+            "4": 3.17,
+            "5": 1.07,
+            "6": 0.49,
+            "7": 0.14
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1972,
+              "ms_per_graph": 12.2696,
+              "tokens_per_graph": 16.11,
+              "offered_per_graph": 13.014
+            },
+            "b1_w8": {
+              "rounds": 1412,
+              "ms_per_graph": 5.392,
+              "tokens_per_graph": 2.485,
+              "offered_per_graph": 2.928
+            },
+            "b6_w8": {
+              "rounds": 23,
+              "ms_per_graph": 10.874,
+              "tokens_per_graph": 13.913,
+              "offered_per_graph": 13.826
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8199,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 10.84,
+        "delta_pct": 0.84
+      },
+      "c16": {
+        "localspark": {
+          "tok_per_s": 1848.77,
+          "gpu_tok_per_s": 1848.63,
+          "accept_length": 2.2099,
+          "raw_acceptance_pct": 66.0,
+          "ms_per_graph": 17.5426,
+          "tokens_per_graph": 32.43,
+          "offered_per_graph": 24.972,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.88,
+            "2": 29.48,
+            "3": 10.05,
+            "4": 3.04,
+            "5": 0.71,
+            "6": 0.2,
+            "7": 0.05
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1430,
+              "ms_per_graph": 5.3074,
+              "tokens_per_graph": 2.227,
+              "offered_per_graph": 2.66
+            },
+            "b16_w8": {
+              "rounds": 1390,
+              "ms_per_graph": 17.5612,
+              "tokens_per_graph": 33.005,
+              "offered_per_graph": 26.174
+            },
+            "b4_w8": {
+              "rounds": 4,
+              "ms_per_graph": 9.4419,
+              "tokens_per_graph": 8.5,
+              "offered_per_graph": 8.75
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8612,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1853.39,
+          "gpu_tok_per_s": 1852.96,
+          "accept_length": 2.2143,
+          "raw_acceptance_pct": 69.18,
+          "ms_per_graph": 16.9653,
+          "tokens_per_graph": 31.436,
+          "offered_per_graph": 22.327,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 60.36,
+            "2": 25.93,
+            "3": 9.0,
+            "4": 2.81,
+            "5": 0.92,
+            "6": 0.35,
+            "7": 0.08
+          },
+          "top_graphs": {
+            "b16_w8": {
+              "rounds": 1457,
+              "ms_per_graph": 16.7591,
+              "tokens_per_graph": 31.539,
+              "offered_per_graph": 22.594
+            },
+            "b1_w8": {
+              "rounds": 1406,
+              "ms_per_graph": 5.4047,
+              "tokens_per_graph": 2.38,
+              "offered_per_graph": 2.956
+            },
+            "b16_w1": {
+              "rounds": 4,
+              "ms_per_graph": 9.2639,
+              "tokens_per_graph": 16.0,
+              "offered_per_graph": 0.0
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8815,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -4.62,
+        "delta_pct": -0.25
+      },
+      "c64": {
+        "localspark": {
+          "tok_per_s": 3460.86,
+          "gpu_tok_per_s": 3461.53,
+          "accept_length": 2.1651,
+          "raw_acceptance_pct": 75.68,
+          "ms_per_graph": 33.9824,
+          "tokens_per_graph": 117.631,
+          "offered_per_graph": 71.015,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 59.54,
+            "2": 23.28,
+            "3": 7.47,
+            "4": 2.38,
+            "5": 0.77,
+            "6": 0.29,
+            "7": 0.07
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1444,
+              "ms_per_graph": 5.2507,
+              "tokens_per_graph": 2.274,
+              "offered_per_graph": 2.456
+            },
+            "b64_w8": {
+              "rounds": 696,
+              "ms_per_graph": 34.5593,
+              "tokens_per_graph": 122.94,
+              "offered_per_graph": 80.987
+            },
+            "b1_w6": {
+              "rounds": 6,
+              "ms_per_graph": 5.9725,
+              "tokens_per_graph": 2.333,
+              "offered_per_graph": 2.833
+            },
+            "b32_w8": {
+              "rounds": 3,
+              "ms_per_graph": 34.3496,
+              "tokens_per_graph": 75.0,
+              "offered_per_graph": 138.667
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 3466.66,
+          "gpu_tok_per_s": 3467.85,
+          "accept_length": 2.1483,
+          "raw_acceptance_pct": 75.14,
+          "ms_per_graph": 33.4198,
+          "tokens_per_graph": 115.895,
+          "offered_per_graph": 69.21,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 57.86,
+            "2": 22.67,
+            "3": 6.53,
+            "4": 2.1,
+            "5": 0.79,
+            "6": 0.3,
+            "7": 0.09
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1464,
+              "ms_per_graph": 5.1897,
+              "tokens_per_graph": 2.177,
+              "offered_per_graph": 2.48
+            },
+            "b64_w8": {
+              "rounds": 709,
+              "ms_per_graph": 33.9479,
+              "tokens_per_graph": 120.815,
+              "offered_per_graph": 77.887
+            },
+            "b32_w8": {
+              "rounds": 3,
+              "ms_per_graph": 33.5109,
+              "tokens_per_graph": 83.0,
+              "offered_per_graph": 132.0
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8698,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -5.8,
+        "delta_pct": -0.17
+      }
     },
     "128k": {
-      "wall": 60953,
-      "gpu": 61438
+      "c1": {
+        "localspark": {
+          "tok_per_s": 437.92,
+          "gpu_tok_per_s": 438.68,
+          "accept_length": 2.3791,
+          "raw_acceptance_pct": 48.05,
+          "ms_per_graph": 5.4224,
+          "tokens_per_graph": 2.379,
+          "offered_per_graph": 2.869,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 69.43,
+            "2": 43.15,
+            "3": 19.39,
+            "4": 1.63,
+            "5": 0.27,
+            "6": 0.11,
+            "7": 0.02
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 5458,
+              "ms_per_graph": 5.3786,
+              "tokens_per_graph": 2.331,
+              "offered_per_graph": 2.805
+            },
+            "b1_w6": {
+              "rounds": 114,
+              "ms_per_graph": 6.0187,
+              "tokens_per_graph": 2.737,
+              "offered_per_graph": 2.912
+            },
+            "b1_w1": {
+              "rounds": 3,
+              "ms_per_graph": 3.8752,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 439.45,
+          "gpu_tok_per_s": 440.26,
+          "accept_length": 2.3505,
+          "raw_acceptance_pct": 48.06,
+          "ms_per_graph": 5.3388,
+          "tokens_per_graph": 2.35,
+          "offered_per_graph": 2.81,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 68.86,
+            "2": 43.9,
+            "3": 19.15,
+            "4": 1.84,
+            "5": 0.77,
+            "6": 0.09,
+            "7": 0.04
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 5615,
+              "ms_per_graph": 5.352,
+              "tokens_per_graph": 2.346,
+              "offered_per_graph": 2.855
+            },
+            "b1_w1": {
+              "rounds": 2,
+              "ms_per_graph": 3.8463,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -1.53,
+        "delta_pct": -0.35
+      },
+      "c4": {
+        "localspark": {
+          "tok_per_s": 947.42,
+          "gpu_tok_per_s": 947.82,
+          "accept_length": 2.2596,
+          "raw_acceptance_pct": 58.9,
+          "ms_per_graph": 9.1468,
+          "tokens_per_graph": 8.67,
+          "offered_per_graph": 7.929,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 65.51,
+            "2": 33.97,
+            "3": 12.93,
+            "4": 3.96,
+            "5": 1.05,
+            "6": 0.35,
+            "7": 0.07
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2573,
+              "ms_per_graph": 9.1054,
+              "tokens_per_graph": 8.668,
+              "offered_per_graph": 8.016
+            },
+            "b1_w8": {
+              "rounds": 1190,
+              "ms_per_graph": 5.2768,
+              "tokens_per_graph": 2.208,
+              "offered_per_graph": 2.531
+            },
+            "b1_w6": {
+              "rounds": 56,
+              "ms_per_graph": 5.974,
+              "tokens_per_graph": 2.804,
+              "offered_per_graph": 2.982
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 959.62,
+          "gpu_tok_per_s": 960.17,
+          "accept_length": 2.3237,
+          "raw_acceptance_pct": 61.31,
+          "ms_per_graph": 9.1186,
+          "tokens_per_graph": 8.755,
+          "offered_per_graph": 7.756,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 65.66,
+            "2": 34.57,
+            "3": 13.65,
+            "4": 4.88,
+            "5": 1.44,
+            "6": 0.42,
+            "7": 0.06
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2574,
+              "ms_per_graph": 9.1186,
+              "tokens_per_graph": 8.821,
+              "offered_per_graph": 7.961
+            },
+            "b1_w8": {
+              "rounds": 1260,
+              "ms_per_graph": 5.2302,
+              "tokens_per_graph": 2.21,
+              "offered_per_graph": 2.557
+            },
+            "b1_w1": {
+              "rounds": 2,
+              "ms_per_graph": 3.848,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -12.2,
+        "delta_pct": -1.27
+      },
+      "c8": {
+        "localspark": {
+          "tok_per_s": 1333.14,
+          "gpu_tok_per_s": 1333.47,
+          "accept_length": 2.2532,
+          "raw_acceptance_pct": 64.01,
+          "ms_per_graph": 12.4516,
+          "tokens_per_graph": 16.604,
+          "offered_per_graph": 13.477,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.27,
+            "2": 31.07,
+            "3": 11.03,
+            "4": 3.31,
+            "5": 0.9,
+            "6": 0.26,
+            "7": 0.05
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1849,
+              "ms_per_graph": 12.4129,
+              "tokens_per_graph": 16.734,
+              "offered_per_graph": 13.625
+            },
+            "b1_w8": {
+              "rounds": 1246,
+              "ms_per_graph": 5.1564,
+              "tokens_per_graph": 2.108,
+              "offered_per_graph": 2.267
+            },
+            "b6_w8": {
+              "rounds": 36,
+              "ms_per_graph": 13.152,
+              "tokens_per_graph": 13.583,
+              "offered_per_graph": 24.25
+            },
+            "b1_w6": {
+              "rounds": 24,
+              "ms_per_graph": 5.9648,
+              "tokens_per_graph": 3.833,
+              "offered_per_graph": 3.417
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1299.0,
+          "gpu_tok_per_s": 1299.72,
+          "accept_length": 2.2403,
+          "raw_acceptance_pct": 65.92,
+          "ms_per_graph": 12.4203,
+          "tokens_per_graph": 16.143,
+          "offered_per_graph": 12.388,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.03,
+            "2": 29.79,
+            "3": 10.82,
+            "4": 3.68,
+            "5": 1.15,
+            "6": 0.4,
+            "7": 0.12
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1822,
+              "ms_per_graph": 12.5442,
+              "tokens_per_graph": 16.486,
+              "offered_per_graph": 13.131
+            },
+            "b1_w8": {
+              "rounds": 1233,
+              "ms_per_graph": 5.3453,
+              "tokens_per_graph": 2.35,
+              "offered_per_graph": 2.77
+            },
+            "b6_w8": {
+              "rounds": 46,
+              "ms_per_graph": 12.3419,
+              "tokens_per_graph": 14.609,
+              "offered_per_graph": 19.239
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8723,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 34.14,
+        "delta_pct": 2.63
+      },
+      "c16": {
+        "localspark": {
+          "tok_per_s": 1831.62,
+          "gpu_tok_per_s": 1832.08,
+          "accept_length": 2.1343,
+          "raw_acceptance_pct": 70.49,
+          "ms_per_graph": 16.2731,
+          "tokens_per_graph": 29.814,
+          "offered_per_graph": 19.597,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 59.16,
+            "2": 23.19,
+            "3": 6.63,
+            "4": 1.84,
+            "5": 0.57,
+            "6": 0.19,
+            "7": 0.04
+          },
+          "top_graphs": {
+            "b16_w8": {
+              "rounds": 1432,
+              "ms_per_graph": 16.3457,
+              "tokens_per_graph": 30.344,
+              "offered_per_graph": 20.617
+            },
+            "b1_w8": {
+              "rounds": 1209,
+              "ms_per_graph": 5.2014,
+              "tokens_per_graph": 2.221,
+              "offered_per_graph": 2.366
+            },
+            "b1_w6": {
+              "rounds": 51,
+              "ms_per_graph": 5.9663,
+              "tokens_per_graph": 2.647,
+              "offered_per_graph": 2.627
+            },
+            "b1_w1": {
+              "rounds": 2,
+              "ms_per_graph": 3.8552,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1828.83,
+          "gpu_tok_per_s": 1829.06,
+          "accept_length": 2.201,
+          "raw_acceptance_pct": 67.42,
+          "ms_per_graph": 17.376,
+          "tokens_per_graph": 31.782,
+          "offered_per_graph": 23.409,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.05,
+            "2": 28.17,
+            "3": 9.45,
+            "4": 3.19,
+            "5": 1.09,
+            "6": 0.47,
+            "7": 0.11
+          },
+          "top_graphs": {
+            "b16_w8": {
+              "rounds": 1334,
+              "ms_per_graph": 17.5523,
+              "tokens_per_graph": 32.689,
+              "offered_per_graph": 25.124
+            },
+            "b1_w8": {
+              "rounds": 1252,
+              "ms_per_graph": 5.2641,
+              "tokens_per_graph": 2.231,
+              "offered_per_graph": 2.532
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8738,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 2.79,
+        "delta_pct": 0.15
+      },
+      "c32": {
+        "localspark": {
+          "tok_per_s": 2435.02,
+          "gpu_tok_per_s": 2434.84,
+          "accept_length": 2.2021,
+          "raw_acceptance_pct": 61.75,
+          "ms_per_graph": 27.0621,
+          "tokens_per_graph": 65.892,
+          "offered_per_graph": 54.991,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 64.01,
+            "2": 30.43,
+            "3": 11.53,
+            "4": 3.71,
+            "5": 0.97,
+            "6": 0.37,
+            "7": 0.1
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1222,
+              "ms_per_graph": 5.3581,
+              "tokens_per_graph": 2.282,
+              "offered_per_graph": 2.752
+            },
+            "b32_w8": {
+              "rounds": 855,
+              "ms_per_graph": 26.9689,
+              "tokens_per_graph": 66.888,
+              "offered_per_graph": 57.285
+            },
+            "b16_w8": {
+              "rounds": 12,
+              "ms_per_graph": 20.4051,
+              "tokens_per_graph": 52.833,
+              "offered_per_graph": 62.5
+            },
+            "b1_w6": {
+              "rounds": 9,
+              "ms_per_graph": 5.9754,
+              "tokens_per_graph": 3.222,
+              "offered_per_graph": 2.778
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 2460.0,
+          "gpu_tok_per_s": 2459.3,
+          "accept_length": 2.1719,
+          "raw_acceptance_pct": 72.18,
+          "ms_per_graph": 24.0678,
+          "tokens_per_graph": 59.19,
+          "offered_per_graph": 37.669,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 58.35,
+            "2": 22.82,
+            "3": 6.63,
+            "4": 2.14,
+            "5": 0.78,
+            "6": 0.31,
+            "7": 0.05
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1263,
+              "ms_per_graph": 5.2197,
+              "tokens_per_graph": 2.201,
+              "offered_per_graph": 2.458
+            },
+            "b32_w8": {
+              "rounds": 960,
+              "ms_per_graph": 24.2295,
+              "tokens_per_graph": 60.665,
+              "offered_per_graph": 40.058
+            },
+            "b16_w8": {
+              "rounds": 5,
+              "ms_per_graph": 12.0881,
+              "tokens_per_graph": 26.6,
+              "offered_per_graph": 30.6
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8688,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -24.98,
+        "delta_pct": -1.02
+      }
+    },
+    "256k": {
+      "c1": {
+        "localspark": {
+          "tok_per_s": 430.98,
+          "gpu_tok_per_s": 431.93,
+          "accept_length": 2.3298,
+          "raw_acceptance_pct": 50.98,
+          "ms_per_graph": 5.394,
+          "tokens_per_graph": 2.33,
+          "offered_per_graph": 2.609,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 69.43,
+            "2": 43.17,
+            "3": 16.51,
+            "4": 1.64,
+            "5": 0.04,
+            "6": 0.04,
+            "7": 0.02
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 5555,
+              "ms_per_graph": 5.4049,
+              "tokens_per_graph": 2.307,
+              "offered_per_graph": 2.654
+            },
+            "b1_w6": {
+              "rounds": 3,
+              "ms_per_graph": 6.3569,
+              "tokens_per_graph": 3.333,
+              "offered_per_graph": 4.0
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.9194,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 440.25,
+          "gpu_tok_per_s": 441.18,
+          "accept_length": 2.3818,
+          "raw_acceptance_pct": 51.23,
+          "ms_per_graph": 5.3978,
+          "tokens_per_graph": 2.381,
+          "offered_per_graph": 2.697,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 70.33,
+            "2": 46.01,
+            "3": 18.79,
+            "4": 1.4,
+            "5": 0.29,
+            "6": 0.11,
+            "7": 0.05
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 5557,
+              "ms_per_graph": 5.4077,
+              "tokens_per_graph": 2.37,
+              "offered_per_graph": 2.73
+            },
+            "b1_w1": {
+              "rounds": 4,
+              "ms_per_graph": 3.8718,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": -9.27,
+        "delta_pct": -2.11
+      },
+      "c4": {
+        "localspark": {
+          "tok_per_s": 935.35,
+          "gpu_tok_per_s": 935.76,
+          "accept_length": 2.28,
+          "raw_acceptance_pct": 61.61,
+          "ms_per_graph": 9.2766,
+          "tokens_per_graph": 8.681,
+          "offered_per_graph": 7.605,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 65.58,
+            "2": 34.6,
+            "3": 12.42,
+            "4": 3.76,
+            "5": 0.9,
+            "6": 0.27,
+            "7": 0.03
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2534,
+              "ms_per_graph": 9.2285,
+              "tokens_per_graph": 8.686,
+              "offered_per_graph": 7.599
+            },
+            "b1_w8": {
+              "rounds": 1250,
+              "ms_per_graph": 5.2635,
+              "tokens_per_graph": 2.194,
+              "offered_per_graph": 2.385
+            },
+            "b2_w8": {
+              "rounds": 3,
+              "ms_per_graph": 7.4339,
+              "tokens_per_graph": 4.0,
+              "offered_per_graph": 4.667
+            },
+            "b1_w1": {
+              "rounds": 2,
+              "ms_per_graph": 3.8788,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 927.97,
+          "gpu_tok_per_s": 928.25,
+          "accept_length": 2.2737,
+          "raw_acceptance_pct": 58.71,
+          "ms_per_graph": 9.4131,
+          "tokens_per_graph": 8.738,
+          "offered_per_graph": 8.073,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 65.8,
+            "2": 35.4,
+            "3": 12.21,
+            "4": 3.85,
+            "5": 1.24,
+            "6": 0.35,
+            "7": 0.09
+          },
+          "top_graphs": {
+            "b4_w8": {
+              "rounds": 2517,
+              "ms_per_graph": 9.314,
+              "tokens_per_graph": 8.711,
+              "offered_per_graph": 8.0
+            },
+            "b1_w8": {
+              "rounds": 1272,
+              "ms_per_graph": 5.1875,
+              "tokens_per_graph": 2.276,
+              "offered_per_graph": 2.21
+            },
+            "b2_w8": {
+              "rounds": 2,
+              "ms_per_graph": 6.3728,
+              "tokens_per_graph": 4.0,
+              "offered_per_graph": 3.5
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8214,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 7.38,
+        "delta_pct": 0.8
+      },
+      "c8": {
+        "localspark": {
+          "tok_per_s": 1304.29,
+          "gpu_tok_per_s": 1304.66,
+          "accept_length": 2.2341,
+          "raw_acceptance_pct": 65.98,
+          "ms_per_graph": 12.6477,
+          "tokens_per_graph": 16.501,
+          "offered_per_graph": 12.892,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 64.04,
+            "2": 30.42,
+            "3": 10.31,
+            "4": 3.05,
+            "5": 0.95,
+            "6": 0.26,
+            "7": 0.08
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1833,
+              "ms_per_graph": 12.6255,
+              "tokens_per_graph": 16.648,
+              "offered_per_graph": 13.075
+            },
+            "b1_w8": {
+              "rounds": 1233,
+              "ms_per_graph": 5.2873,
+              "tokens_per_graph": 2.2,
+              "offered_per_graph": 2.443
+            },
+            "b6_w8": {
+              "rounds": 20,
+              "ms_per_graph": 12.7191,
+              "tokens_per_graph": 12.5,
+              "offered_per_graph": 21.4
+            },
+            "b1_w6": {
+              "rounds": 12,
+              "ms_per_graph": 6.0355,
+              "tokens_per_graph": 2.667,
+              "offered_per_graph": 3.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1287.34,
+          "gpu_tok_per_s": 1287.37,
+          "accept_length": 2.2873,
+          "raw_acceptance_pct": 62.77,
+          "ms_per_graph": 13.1231,
+          "tokens_per_graph": 16.894,
+          "offered_per_graph": 14.207,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 65.0,
+            "2": 33.29,
+            "3": 12.17,
+            "4": 4.09,
+            "5": 1.21,
+            "6": 0.3,
+            "7": 0.08
+          },
+          "top_graphs": {
+            "b8_w8": {
+              "rounds": 1743,
+              "ms_per_graph": 13.1937,
+              "tokens_per_graph": 17.081,
+              "offered_per_graph": 14.849
+            },
+            "b1_w8": {
+              "rounds": 1230,
+              "ms_per_graph": 5.3531,
+              "tokens_per_graph": 2.361,
+              "offered_per_graph": 2.621
+            },
+            "b6_w8": {
+              "rounds": 34,
+              "ms_per_graph": 11.7095,
+              "tokens_per_graph": 16.029,
+              "offered_per_graph": 16.441
+            },
+            "b1_w1": {
+              "rounds": 2,
+              "ms_per_graph": 3.8798,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 16.95,
+        "delta_pct": 1.32
+      },
+      "c16": {
+        "localspark": {
+          "tok_per_s": 1795.79,
+          "gpu_tok_per_s": 1795.17,
+          "accept_length": 2.2134,
+          "raw_acceptance_pct": 64.7,
+          "ms_per_graph": 18.2611,
+          "tokens_per_graph": 32.782,
+          "offered_per_graph": 25.964,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 64.62,
+            "2": 30.6,
+            "3": 10.69,
+            "4": 3.56,
+            "5": 1.22,
+            "6": 0.41,
+            "7": 0.12
+          },
+          "top_graphs": {
+            "b16_w8": {
+              "rounds": 1272,
+              "ms_per_graph": 18.3579,
+              "tokens_per_graph": 33.571,
+              "offered_per_graph": 27.4
+            },
+            "b1_w8": {
+              "rounds": 1142,
+              "ms_per_graph": 5.2897,
+              "tokens_per_graph": 2.257,
+              "offered_per_graph": 2.376
+            },
+            "b1_w6": {
+              "rounds": 90,
+              "ms_per_graph": 6.0991,
+              "tokens_per_graph": 3.056,
+              "offered_per_graph": 3.3
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.9254,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 1776.75,
+          "gpu_tok_per_s": 1776.98,
+          "accept_length": 2.1539,
+          "raw_acceptance_pct": 68.46,
+          "ms_per_graph": 16.8664,
+          "tokens_per_graph": 29.971,
+          "offered_per_graph": 20.495,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 58.1,
+            "2": 24.61,
+            "3": 7.44,
+            "4": 2.07,
+            "5": 0.61,
+            "6": 0.2,
+            "7": 0.06
+          },
+          "top_graphs": {
+            "b16_w8": {
+              "rounds": 1357,
+              "ms_per_graph": 17.0655,
+              "tokens_per_graph": 30.709,
+              "offered_per_graph": 22.116
+            },
+            "b1_w8": {
+              "rounds": 1231,
+              "ms_per_graph": 5.3515,
+              "tokens_per_graph": 2.298,
+              "offered_per_graph": 2.628
+            },
+            "b16_w1": {
+              "rounds": 19,
+              "ms_per_graph": 9.0423,
+              "tokens_per_graph": 16.0,
+              "offered_per_graph": 0.0
+            },
+            "b2_w8": {
+              "rounds": 5,
+              "ms_per_graph": 8.0706,
+              "tokens_per_graph": 4.8,
+              "offered_per_graph": 7.4
+            }
+          }
+        },
+        "delta_tok_per_s": 19.04,
+        "delta_pct": 1.07
+      },
+      "c32": {
+        "localspark": {
+          "tok_per_s": 2404.33,
+          "gpu_tok_per_s": 2404.37,
+          "accept_length": 2.167,
+          "raw_acceptance_pct": 74.8,
+          "ms_per_graph": 24.4329,
+          "tokens_per_graph": 58.746,
+          "offered_per_graph": 35.756,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 59.38,
+            "2": 23.94,
+            "3": 8.13,
+            "4": 2.71,
+            "5": 0.81,
+            "6": 0.31,
+            "7": 0.08
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1226,
+              "ms_per_graph": 5.3754,
+              "tokens_per_graph": 2.373,
+              "offered_per_graph": 2.602
+            },
+            "b32_w8": {
+              "rounds": 966,
+              "ms_per_graph": 25.0149,
+              "tokens_per_graph": 61.716,
+              "offered_per_graph": 42.203
+            },
+            "b1_w6": {
+              "rounds": 2,
+              "ms_per_graph": 5.947,
+              "tokens_per_graph": 2.0,
+              "offered_per_graph": 2.5
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.9292,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "native_dspark": {
+          "tok_per_s": 2389.55,
+          "gpu_tok_per_s": 2389.96,
+          "accept_length": 2.1931,
+          "raw_acceptance_pct": 65.67,
+          "ms_per_graph": 26.7328,
+          "tokens_per_graph": 63.89,
+          "offered_per_graph": 48.562,
+          "loop_detected": false,
+          "S_vr_pct": {
+            "1": 63.39,
+            "2": 29.64,
+            "3": 11.14,
+            "4": 3.76,
+            "5": 1.37,
+            "6": 0.51,
+            "7": 0.13
+          },
+          "top_graphs": {
+            "b1_w8": {
+              "rounds": 1208,
+              "ms_per_graph": 5.4552,
+              "tokens_per_graph": 2.44,
+              "offered_per_graph": 2.85
+            },
+            "b32_w8": {
+              "rounds": 860,
+              "ms_per_graph": 26.9798,
+              "tokens_per_graph": 66.514,
+              "offered_per_graph": 53.251
+            },
+            "b16_w8": {
+              "rounds": 1,
+              "ms_per_graph": 22.8308,
+              "tokens_per_graph": 76.0,
+              "offered_per_graph": 112.0
+            },
+            "b1_w1": {
+              "rounds": 1,
+              "ms_per_graph": 3.8217,
+              "tokens_per_graph": 1.0,
+              "offered_per_graph": 0.0
+            }
+          }
+        },
+        "delta_tok_per_s": 14.78,
+        "delta_pct": 0.62
+      }
     }
   },
-  "tetris_1s_burst_5runs_t1": {
-    "think_off": {
+  "heldout_suites": {
+    "eval_60_c1_cold": {
       "localspark": {
-        "burst_best": 1003.47,
-        "burst_med": 992.49,
-        "gen_best": 957.76,
-        "gen_med": 924.48,
-        "step_ms": 6.97,
-        "acc_pct": 84.94,
-        "html_ok": "5/5",
-        "per_depth": [
-          97.8,
-          93.6,
-          89.7,
-          83.9,
-          80.4,
-          74.8,
-          67.8
-        ]
-      },
-      "stock_1214": {
-        "burst_best": 1007.33,
-        "burst_med": 999.83,
-        "gen_best": 944.78,
-        "gen_med": 933.47,
-        "step_ms": 7.102,
-        "acc_pct": 80.17,
-        "html_ok": "5/5",
-        "per_depth": [
-          97.1,
-          94.1,
-          89.2,
-          83.4,
-          78.1,
-          66.6,
-          52.7
-        ]
-      }
-    },
-    "think_on_high": {
-      "localspark": {
-        "burst_best": 1024.11,
-        "burst_med": 1017.1,
-        "gen_best": 740.93,
-        "gen_med": 729.97,
-        "step_ms": 6.757,
-        "acc_pct": 79.79,
-        "html_ok": "5/5",
-        "per_depth": [
-          93.9,
-          79.3,
-          73.7,
-          75.8,
-          77.1,
-          77.8,
-          70.8
-        ]
-      },
-      "stock_1214": {
-        "burst_best": 998.38,
-        "burst_med": 978.0,
-        "gen_best": 745.32,
-        "gen_med": 722.21,
-        "step_ms": 6.949,
-        "acc_pct": 66.9,
-        "html_ok": "5/5",
-        "per_depth": [
-          89.4,
-          78.6,
-          68.8,
-          61.1,
-          54.1,
-          54.0,
-          45.1
-        ]
-      }
-    },
-    "think_on_max": {
-      "localspark": {
-        "burst_best": 1011.49,
-        "burst_med": 979.82,
-        "gen_best": 693.0,
-        "gen_med": 660.74,
-        "step_ms": 6.661,
-        "acc_pct": 76.08,
-        "html_ok": "0/5 (16K cap)",
-        "per_depth": [
-          93.3,
-          75.1,
-          67.1,
-          69.0,
-          72.8,
-          73.6,
-          68.1
-        ]
-      },
-      "stock_1214": {
-        "burst_best": 1035.23,
-        "burst_med": 993.1,
-        "gen_best": 707.31,
-        "gen_med": 694.66,
-        "step_ms": 6.858,
-        "acc_pct": 63.26,
-        "html_ok": "0/5 (16K cap)",
-        "per_depth": [
-          88.3,
-          76.4,
-          65.5,
-          56.3,
-          49.2,
-          47.3,
-          36.9
-        ]
-      }
-    },
-    "tetris_c30_stress": {
-      "think_off": {
-        "complete_html": "30/30",
-        "agg_tok_s": 4483.3,
-        "wall_s": 31.18,
-        "errors": 0
-      },
-      "think_on_high": {
-        "complete_html": "30/30",
-        "agg_tok_s": 3261.5,
-        "wall_s": 105.61,
-        "errors": 0
-      }
-    }
-  },
-  "lossless_quality_and_stress_t1": {
-    "lavd_30_c30": {
-      "exact": 30,
-      "fail": 0,
-      "hit_max_tokens": 0,
-      "total_tokens": 270508,
-      "avg_tokens": 9017,
-      "avg_elapsed_s": 82.5,
-      "avg_ttft_s": 10.84,
-      "mean_req_gen_tok_s": 125.2
-    },
-    "estonia_30_c30": {
-      "pass": 30,
-      "fail": 0,
-      "hit_max_tokens": 0,
-      "total_tokens": 26723,
-      "avg_tokens": 891,
-      "avg_elapsed_s": 8.3,
-      "avg_ttft_s": 0.4,
-      "mean_req_gen_tok_s": 111.0
-    },
-    "hotel_lights_30_c30": {
-      "exact": 30,
-      "fail": 0,
-      "hit_max_tokens": 0,
-      "total_tokens": 233431,
-      "avg_tokens": 7781,
-      "avg_elapsed_s": 79.3,
-      "avg_ttft_s": 0.15,
-      "mean_req_gen_tok_s": 98.1
-    },
-    "mmlu_pro_200_c64": {
-      "correct": 179,
-      "total": 200,
-      "accuracy_pct": 89.5,
-      "wilson_95_ci": [
-        84.48,
-        93.03
-      ],
-      "hit_max_tokens": 0,
-      "total_tokens": 273941,
-      "avg_tokens": 1370,
-      "avg_elapsed_s": 21.8,
-      "avg_ttft_s": 0.86
-    },
-    "agentic_c30": {
-      "passed": 240,
-      "total": 240,
-      "failed": 0,
-      "tool_call_rate": "100%",
-      "wall_s": 74.4
-    },
-    "bfcl_v4_c30": {
-      "inference_errors": 0,
-      "wall_s": 504,
-      "localspark_mean_pct": 82.8,
-      "stock_1214_mean_pct": 81.59,
-      "delta_pp_unrounded": 1.2,
-      "categories": {
-        "simple_python": [
-          91.0,
-          92.0
-        ],
-        "multiple": [
-          94.0,
-          90.5
-        ],
-        "parallel": [
-          90.5,
-          89.5
-        ],
-        "parallel_multiple": [
-          83.0,
-          82.0
-        ],
-        "irrelevance": [
-          68.75,
-          68.75
-        ],
-        "live_simple": [
-          79.84,
-          77.91
-        ],
-        "multi_turn_base": [
-          72.5,
-          70.5
-        ]
-      }
-    },
-    "vision_multimodal": {
-      "passed": 12,
-      "total": 13,
-      "c4_batch_passed": "8/8 in 3.04s",
-      "server_errors": 0
-    },
-    "server_audit": {
-      "requests_admitted": 4893,
-      "requests_completed": 4893,
-      "generated_tokens_total": 2382484,
-      "panics": 0,
-      "cuda_errors": 0,
-      "rank_divergence": 0
-    }
-  },
-  "decode_matrices_t1": {
-    "stock_1214_alpha10": {
-      "0k": {
-        "1": 421.4,
-        "2": 683.1,
-        "4": 920.5,
-        "8": 1227.4,
-        "16": 1787.2,
-        "32": 2481.5,
-        "64": 3397.8
-      },
-      "32k": {
-        "1": 405.6,
-        "4": 907.6,
-        "8": 1227.0,
-        "16": 1763.1,
-        "64": 3342.2
-      }
-    },
-    "localspark_alpha10_b256": {
-      "0k": {
-        "1": 428.6,
-        "2": 684.6,
-        "4": 930.4,
-        "8": 1254.4,
-        "16": 1839.8,
-        "32": 2570.9,
-        "64": 3499.8
-      },
-      "32k": {
-        "1": 423.2,
-        "4": 912.2,
-        "8": 1220.0,
-        "16": 1760.2,
-        "64": 3414.5
-      }
-    },
-    "localspark_alpha10_b128": {
-      "0k": {
-        "1": 445.7,
-        "2": 697.2,
-        "4": 939.8,
-        "8": 1257.2,
-        "16": 1794.5,
-        "32": 2551.5,
-        "64": 3503.3
-      },
-      "32k": {
-        "1": 411.9,
-        "64": 3443.6
-      }
-    },
-    "localspark_alpha05_b128": {
-      "0k": {
-        "1_warm": 438.5,
-        "1_cold_peak": 459.5,
-        "32": 2440.8,
-        "64": 3516.7
-      },
-      "32k": {
-        "1": 439.8,
-        "64": 3469.7
-      }
-    }
-  },
-  "heldout_60_stratified_live_t1": {
-    "c1": {
-      "stock_1214": {
-        "tok_s": 463.6,
-        "tokens": 43034,
-        "wall_s": 92.83,
-        "al": 2.924,
-        "raw_acc_pct": 48.2,
-        "step_ms": 6.231,
-        "per_depth_pct": [
-          75.1,
-          53.2,
-          38.3,
-          32.9,
-          23.4,
-          24.9,
-          16.8
-        ],
+        "tok_per_s": 475.7,
+        "scrape_wall_tok_per_s": 475.34,
+        "gpu_tok_per_s": 491.44,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 41313,
+        "accept_length": 2.8185,
+        "tau_eff": 2.8198,
+        "raw_acceptance_pct": 58.78,
+        "ms_per_graph": 5.7167,
+        "tokens_per_graph": 2.809,
+        "offered_per_graph": 3.084,
+        "S_vr_pct": {
+          "1": 77.91,
+          "2": 54.35,
+          "3": 30.37,
+          "4": 11.06,
+          "5": 5.61,
+          "6": 1.52,
+          "7": 0.85
+        },
+        "top_graphs": {
+          "b1_w8": {
+            "rounds": 11990,
+            "ms_per_graph": 5.6224,
+            "tokens_per_graph": 2.65,
+            "offered_per_graph": 2.969
+          },
+          "b1_w6": {
+            "rounds": 2566,
+            "ms_per_graph": 6.1334,
+            "tokens_per_graph": 3.467,
+            "offered_per_graph": 3.513
+          },
+          "b4_w8": {
+            "rounds": 114,
+            "ms_per_graph": 6.4565,
+            "tokens_per_graph": 5.0,
+            "offered_per_graph": 5.947
+          },
+          "b1_w1": {
+            "rounds": 14,
+            "ms_per_graph": 4.0488,
+            "tokens_per_graph": 1.0,
+            "offered_per_graph": 0.0
+          }
+        },
         "per_domain_tok_s": {
-          "v2_math": 537.9,
-          "v2_code": 492.5,
-          "v2_chat": 398.7,
-          "v2_stem": 424.6,
-          "cascade2_sft": 509.9,
-          "cascade2_rl": 432.8
+          "cascade2_rl": 440.97,
+          "cascade2_sft": 505.65,
+          "v2_chat": 411.21,
+          "v2_code": 508.0,
+          "v2_math": 562.23,
+          "v2_stem": 426.15
         }
       },
-      "localspark_alpha10_b128": {
-        "tok_s": 474.7,
-        "tokens": 41553,
-        "wall_s": 87.53,
-        "al": 2.784,
-        "raw_acc_pct": 61.8,
-        "step_ms": 5.793,
-        "per_depth_pct": [
-          80.1,
-          54.8,
-          48.8,
-          49.0,
-          50.3,
-          55.6,
-          48.8
-        ],
+      "native_dspark": {
+        "tok_per_s": 474.6,
+        "scrape_wall_tok_per_s": 474.3,
+        "gpu_tok_per_s": 493.01,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 42974,
+        "accept_length": 2.7922,
+        "tau_eff": 2.79,
+        "raw_acceptance_pct": 51.46,
+        "ms_per_graph": 5.6394,
+        "tokens_per_graph": 2.78,
+        "offered_per_graph": 3.467,
+        "S_vr_pct": {
+          "1": 74.71,
+          "2": 53.11,
+          "3": 29.81,
+          "4": 12.53,
+          "5": 6.59,
+          "6": 1.62,
+          "7": 0.42
+        },
+        "top_graphs": {
+          "b1_w8": {
+            "rounds": 15398,
+            "ms_per_graph": 5.6436,
+            "tokens_per_graph": 2.785,
+            "offered_per_graph": 3.476
+          },
+          "b1_w1": {
+            "rounds": 37,
+            "ms_per_graph": 3.9201,
+            "tokens_per_graph": 1.0,
+            "offered_per_graph": 0.0
+          }
+        },
         "per_domain_tok_s": {
-          "v2_math": 535.0,
-          "v2_code": 487.1,
-          "v2_chat": 420.1,
-          "v2_stem": 445.2,
-          "cascade2_sft": 539.8,
-          "cascade2_rl": 432.5
+          "cascade2_rl": 444.01,
+          "cascade2_sft": 515.53,
+          "v2_chat": 396.17,
+          "v2_code": 514.29,
+          "v2_math": 584.65,
+          "v2_stem": 431.81
         }
       },
-      "localspark_alpha05_b128": {
-        "tok_s": 493.5,
-        "tokens": 42906,
-        "wall_s": 86.95,
-        "al": 3.127,
-        "raw_acc_pct": 59.7,
-        "step_ms": 6.254,
-        "per_depth_pct": [
-          85.2,
-          56.9,
-          44.6,
-          44.3,
-          47.2,
-          50.4,
-          47.7
-        ],
-        "per_domain_tok_s": {
-          "v2_math": 556.2,
-          "v2_code": 510.8,
-          "v2_chat": 433.2,
-          "v2_stem": 457.4,
-          "cascade2_sft": 561.9,
-          "cascade2_rl": 460.7
-        }
-      }
+      "delta_tok_per_s": 1.1,
+      "delta_pct": 0.23
     },
-    "c60": {
-      "stock_1214": {
-        "tok_s": 2026.0,
-        "tokens": 40969,
-        "wall_s": 20.22,
-        "al": 2.642,
-        "raw_acc_pct": 66.5,
-        "step_ms": 27.601,
-        "per_depth_pct": [
-          77.1,
-          65.8,
-          61.6,
-          58.5,
-          55.3,
-          47.9,
-          37.7
-        ]
+    "eval_60_c1_warm": {
+      "localspark": {
+        "tok_per_s": 484.2,
+        "scrape_wall_tok_per_s": 483.91,
+        "gpu_tok_per_s": 487.75,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 41526,
+        "accept_length": 2.7762,
+        "tau_eff": 2.7778,
+        "raw_acceptance_pct": 59.43,
+        "ms_per_graph": 5.6741,
+        "tokens_per_graph": 2.768,
+        "offered_per_graph": 2.98,
+        "S_vr_pct": {
+          "1": 77.8,
+          "2": 53.4,
+          "3": 29.77,
+          "4": 10.57,
+          "5": 4.23,
+          "6": 1.04,
+          "7": 0.66
+        },
+        "top_graphs": {
+          "b1_w8": {
+            "rounds": 12456,
+            "ms_per_graph": 5.5914,
+            "tokens_per_graph": 2.653,
+            "offered_per_graph": 2.895
+          },
+          "b1_w6": {
+            "rounds": 2510,
+            "ms_per_graph": 6.0911,
+            "tokens_per_graph": 3.337,
+            "offered_per_graph": 3.408
+          },
+          "b1_w1": {
+            "rounds": 13,
+            "ms_per_graph": 4.0465,
+            "tokens_per_graph": 1.0,
+            "offered_per_graph": 0.0
+          },
+          "b4_w8": {
+            "rounds": 4,
+            "ms_per_graph": 6.9128,
+            "tokens_per_graph": 6.5,
+            "offered_per_graph": 6.0
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 447.28,
+          "cascade2_sft": 498.03,
+          "v2_chat": 416.82,
+          "v2_code": 525.06,
+          "v2_math": 564.65,
+          "v2_stem": 455.44
+        }
       },
-      "localspark_alpha10_b128": {
-        "tok_s": 2043.5,
-        "tokens": 42610,
-        "wall_s": 20.85,
-        "al": 2.433,
-        "raw_acc_pct": 73.7,
-        "step_ms": 28.134,
-        "per_depth_pct": [
-          80.3,
-          71.0,
-          69.2,
-          68.2,
-          66.5,
-          62.7,
-          56.3
-        ]
+      "native_dspark": {
+        "tok_per_s": 501.2,
+        "scrape_wall_tok_per_s": 500.92,
+        "gpu_tok_per_s": 504.78,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 43310,
+        "accept_length": 2.823,
+        "tau_eff": 2.8089,
+        "raw_acceptance_pct": 51.62,
+        "ms_per_graph": 5.5449,
+        "tokens_per_graph": 2.799,
+        "offered_per_graph": 3.493,
+        "S_vr_pct": {
+          "1": 74.33,
+          "2": 53.16,
+          "3": 30.48,
+          "4": 13.15,
+          "5": 6.68,
+          "6": 2.39,
+          "7": 0.49
+        },
+        "top_graphs": {
+          "b1_w8": {
+            "rounds": 15313,
+            "ms_per_graph": 5.5604,
+            "tokens_per_graph": 2.815,
+            "offered_per_graph": 3.524
+          },
+          "b1_w1": {
+            "rounds": 139,
+            "ms_per_graph": 3.8428,
+            "tokens_per_graph": 0.993,
+            "offered_per_graph": 0.0
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 464.04,
+          "cascade2_sft": 529.64,
+          "v2_chat": 448.11,
+          "v2_code": 533.13,
+          "v2_math": 576.42,
+          "v2_stem": 464.4
+        }
       },
-      "localspark_alpha05_b128": {
-        "tok_s": 2019.8,
-        "tokens": 42792,
-        "wall_s": 21.19,
-        "al": 2.547,
-        "raw_acc_pct": 67.1,
-        "step_ms": 30.166,
-        "per_depth_pct": [
-          79.6,
-          68.0,
-          59.6,
-          54.9,
-          52.1,
-          47.9,
-          42.7
-        ]
+      "delta_tok_per_s": -17.0,
+      "delta_pct": -3.39
+    },
+    "eval_60_c60": {
+      "localspark": {
+        "tok_per_s": 2318.4,
+        "scrape_wall_tok_per_s": 2311.99,
+        "gpu_tok_per_s": 2356.34,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 43690,
+        "accept_length": 2.7427,
+        "tau_eff": 2.5527,
+        "raw_acceptance_pct": 70.09,
+        "ms_per_graph": 29.5311,
+        "tokens_per_graph": 69.585,
+        "offered_per_graph": 60.402,
+        "S_vr_pct": {
+          "1": 69.59,
+          "2": 38.11,
+          "3": 21.1,
+          "4": 12.24,
+          "5": 7.15,
+          "6": 4.39,
+          "7": 2.49
+        },
+        "top_graphs": {
+          "b64_w8": {
+            "rounds": 270,
+            "ms_per_graph": 41.7536,
+            "tokens_per_graph": 115.563,
+            "offered_per_graph": 94.996
+          },
+          "b32_w8": {
+            "rounds": 127,
+            "ms_per_graph": 32.7081,
+            "tokens_per_graph": 67.102,
+            "offered_per_graph": 67.827
+          },
+          "b16_w8": {
+            "rounds": 77,
+            "ms_per_graph": 20.8061,
+            "tokens_per_graph": 31.792,
+            "offered_per_graph": 28.87
+          },
+          "b2_w8": {
+            "rounds": 59,
+            "ms_per_graph": 6.7558,
+            "tokens_per_graph": 3.932,
+            "offered_per_graph": 4.051
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 54.33,
+          "cascade2_sft": 63.66,
+          "v2_chat": 53.31,
+          "v2_code": 63.59,
+          "v2_math": 66.85,
+          "v2_stem": 51.18
+        }
+      },
+      "native_dspark": {
+        "tok_per_s": 2261.7,
+        "scrape_wall_tok_per_s": 2255.29,
+        "gpu_tok_per_s": 2299.11,
+        "ok": 60,
+        "total": 60,
+        "loops": 0,
+        "total_completion_tokens": 42514,
+        "accept_length": 2.7382,
+        "tau_eff": 2.5223,
+        "raw_acceptance_pct": 69.03,
+        "ms_per_graph": 27.7676,
+        "tokens_per_graph": 63.841,
+        "offered_per_graph": 55.835,
+        "S_vr_pct": {
+          "1": 68.19,
+          "2": 37.77,
+          "3": 20.78,
+          "4": 12.1,
+          "5": 7.01,
+          "6": 4.11,
+          "7": 2.11
+        },
+        "top_graphs": {
+          "b64_w8": {
+            "rounds": 238,
+            "ms_per_graph": 42.4148,
+            "tokens_per_graph": 118.176,
+            "offered_per_graph": 98.05
+          },
+          "b32_w8": {
+            "rounds": 158,
+            "ms_per_graph": 31.3,
+            "tokens_per_graph": 64.171,
+            "offered_per_graph": 63.5
+          },
+          "b16_w8": {
+            "rounds": 71,
+            "ms_per_graph": 20.3574,
+            "tokens_per_graph": 30.676,
+            "offered_per_graph": 27.113
+          },
+          "b6_w8": {
+            "rounds": 59,
+            "ms_per_graph": 11.2523,
+            "tokens_per_graph": 11.847,
+            "offered_per_graph": 10.356
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 53.76,
+          "cascade2_sft": 61.61,
+          "v2_chat": 54.86,
+          "v2_code": 61.93,
+          "v2_math": 67.77,
+          "v2_stem": 51.33
+        }
+      },
+      "delta_tok_per_s": 56.7,
+      "delta_pct": 2.51
+    },
+    "eval_210_c16": {
+      "localspark": {
+        "tok_per_s": 1555.2,
+        "scrape_wall_tok_per_s": 1553.94,
+        "gpu_tok_per_s": 1713.04,
+        "ok": 210,
+        "total": 210,
+        "loops": 0,
+        "total_completion_tokens": 137104,
+        "accept_length": 2.7243,
+        "tau_eff": 2.5764,
+        "raw_acceptance_pct": 70.99,
+        "ms_per_graph": 21.5399,
+        "tokens_per_graph": 36.899,
+        "offered_per_graph": 31.809,
+        "S_vr_pct": {
+          "1": 70.39,
+          "2": 39.88,
+          "3": 21.35,
+          "4": 12.08,
+          "5": 7.14,
+          "6": 4.23,
+          "7": 2.37
+        },
+        "top_graphs": {
+          "b16_w8": {
+            "rounds": 3412,
+            "ms_per_graph": 22.5105,
+            "tokens_per_graph": 39.268,
+            "offered_per_graph": 33.683
+          },
+          "b4_w8": {
+            "rounds": 111,
+            "ms_per_graph": 7.8169,
+            "tokens_per_graph": 5.577,
+            "offered_per_graph": 5.324
+          },
+          "b6_w8": {
+            "rounds": 96,
+            "ms_per_graph": 12.0515,
+            "tokens_per_graph": 12.146,
+            "offered_per_graph": 12.958
+          },
+          "b8_w8": {
+            "rounds": 52,
+            "ms_per_graph": 15.908,
+            "tokens_per_graph": 18.962,
+            "offered_per_graph": 21.731
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 93.81,
+          "cascade2_sft": 97.04,
+          "v2_chat": 88.03,
+          "v2_code": 106.84,
+          "v2_math": 122.17,
+          "v2_stem": 87.82
+        }
+      },
+      "native_dspark": {
+        "tok_per_s": 1531.7,
+        "scrape_wall_tok_per_s": 1536.07,
+        "gpu_tok_per_s": 1699.1,
+        "ok": 210,
+        "total": 210,
+        "loops": 0,
+        "total_completion_tokens": 136347,
+        "accept_length": 2.7185,
+        "tau_eff": 2.5531,
+        "raw_acceptance_pct": 69.3,
+        "ms_per_graph": 21.363,
+        "tokens_per_graph": 36.298,
+        "offered_per_graph": 31.874,
+        "S_vr_pct": {
+          "1": 69.1,
+          "2": 39.25,
+          "3": 21.23,
+          "4": 11.99,
+          "5": 7.13,
+          "6": 4.22,
+          "7": 2.18
+        },
+        "top_graphs": {
+          "b16_w8": {
+            "rounds": 3388,
+            "ms_per_graph": 22.534,
+            "tokens_per_graph": 39.153,
+            "offered_per_graph": 34.296
+          },
+          "b8_w8": {
+            "rounds": 153,
+            "ms_per_graph": 13.3361,
+            "tokens_per_graph": 15.033,
+            "offered_per_graph": 12.464
+          },
+          "b4_w8": {
+            "rounds": 78,
+            "ms_per_graph": 9.6611,
+            "tokens_per_graph": 8.397,
+            "offered_per_graph": 8.872
+          },
+          "b2_w8": {
+            "rounds": 71,
+            "ms_per_graph": 7.031,
+            "tokens_per_graph": 4.211,
+            "offered_per_graph": 4.845
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 91.49,
+          "cascade2_sft": 98.45,
+          "v2_chat": 87.63,
+          "v2_code": 104.43,
+          "v2_math": 118.33,
+          "v2_stem": 90.47
+        }
+      },
+      "delta_tok_per_s": 23.5,
+      "delta_pct": 1.53
+    },
+    "eval_210_c60": {
+      "localspark": {
+        "tok_per_s": 2691.7,
+        "scrape_wall_tok_per_s": 2688.64,
+        "gpu_tok_per_s": 2791.29,
+        "ok": 210,
+        "total": 210,
+        "loops": 0,
+        "total_completion_tokens": 136967,
+        "accept_length": 2.7354,
+        "tau_eff": 2.5939,
+        "raw_acceptance_pct": 70.81,
+        "ms_per_graph": 39.6073,
+        "tokens_per_graph": 110.555,
+        "offered_per_graph": 95.977,
+        "S_vr_pct": {
+          "1": 70.32,
+          "2": 40.46,
+          "3": 21.64,
+          "4": 12.49,
+          "5": 7.42,
+          "6": 4.38,
+          "7": 2.5
+        },
+        "top_graphs": {
+          "b64_w8": {
+            "rounds": 809,
+            "ms_per_graph": 50.2731,
+            "tokens_per_graph": 153.19,
+            "offered_per_graph": 132.863
+          },
+          "b32_w8": {
+            "rounds": 160,
+            "ms_per_graph": 28.9856,
+            "tokens_per_graph": 53.694,
+            "offered_per_graph": 48.462
+          },
+          "b16_w8": {
+            "rounds": 101,
+            "ms_per_graph": 18.1633,
+            "tokens_per_graph": 24.228,
+            "offered_per_graph": 20.832
+          },
+          "b6_w8": {
+            "rounds": 70,
+            "ms_per_graph": 11.466,
+            "tokens_per_graph": 10.886,
+            "offered_per_graph": 8.814
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 51.63,
+          "cascade2_sft": 57.12,
+          "v2_chat": 44.84,
+          "v2_code": 51.39,
+          "v2_math": 59.09,
+          "v2_stem": 45.25
+        }
+      },
+      "native_dspark": {
+        "tok_per_s": 2673.6,
+        "scrape_wall_tok_per_s": 2670.55,
+        "gpu_tok_per_s": 2770.89,
+        "ok": 210,
+        "total": 210,
+        "loops": 0,
+        "total_completion_tokens": 137806,
+        "accept_length": 2.7302,
+        "tau_eff": 2.5695,
+        "raw_acceptance_pct": 70.01,
+        "ms_per_graph": 39.5364,
+        "tokens_per_graph": 109.551,
+        "offered_per_graph": 95.608,
+        "S_vr_pct": {
+          "1": 69.43,
+          "2": 39.79,
+          "3": 21.59,
+          "4": 12.23,
+          "5": 7.3,
+          "6": 4.18,
+          "7": 2.25
+        },
+        "top_graphs": {
+          "b64_w8": {
+            "rounds": 849,
+            "ms_per_graph": 49.762,
+            "tokens_per_graph": 148.802,
+            "offered_per_graph": 129.894
+          },
+          "b32_w8": {
+            "rounds": 115,
+            "ms_per_graph": 28.9019,
+            "tokens_per_graph": 55.113,
+            "offered_per_graph": 47.209
+          },
+          "b16_w8": {
+            "rounds": 101,
+            "ms_per_graph": 19.8577,
+            "tokens_per_graph": 27.683,
+            "offered_per_graph": 25.644
+          },
+          "b6_w8": {
+            "rounds": 76,
+            "ms_per_graph": 11.1846,
+            "tokens_per_graph": 11.368,
+            "offered_per_graph": 8.513
+          }
+        },
+        "per_domain_tok_s": {
+          "cascade2_rl": 50.43,
+          "cascade2_sft": 55.25,
+          "v2_chat": 44.97,
+          "v2_code": 50.81,
+          "v2_math": 57.34,
+          "v2_stem": 45.29
+        }
+      },
+      "delta_tok_per_s": 18.1,
+      "delta_pct": 0.68
+    }
+  },
+  "sm120_gpu3_microbench_savings_us": {
+    "tile128_fullrow_markov": {
+      "label": "Full-row TILE=128 Markov Shortlist",
+      "batch": "B=1",
+      "delta_us": -6.2,
+      "note": "Bit-exact (0.000e+00 max err), evict_last"
+    },
+    "dual_bf16_tc_gemv": {
+      "label": "DualBf16TCGemv Shared-A Split-K",
+      "batch": "B=1..4",
+      "delta_us": -9.8,
+      "note": "Single shared-A load for Q/O projection pair"
+    },
+    "fused_global_kv_tap_m64": {
+      "label": "Fused GlobalKVTap (M <= 64)",
+      "batch": "B=8",
+      "delta_us": -25.1,
+      "note": "Expanded fused kernel threshold from M<=16 to M<=64"
+    },
+    "vp_tree_verifier_2krn_1ag": {
+      "label": "2-Kernel 1-AllGather VP Tree Verifier",
+      "batch": "B=64",
+      "delta_us": -180.3,
+      "note": "-4.9 us at B=1, -180.3 us at B=64 (9.5e-7 parity)"
+    },
+    "litetree_prologue_epilogue": {
+      "label": "Fused LiteTree Prologue + Unpack/Meta",
+      "batch": "B=1",
+      "delta_us": -9.5,
+      "note": "-5.5 us 1-krn prologue + -4.0 us fused unpack/conf"
+    },
+    "b12x_tp_consensus_fix": {
+      "label": "TP-Consensus b12x Cache-Poisoning Fix",
+      "batch": "B=1 tree1x6",
+      "delta_us": -432.0,
+      "note": "Eliminated 40x spurious split-K memset/rotate per graph"
+    }
+  },
+  "per_batch_alpha_ablation": {
+    "schedule": "1:0.55,8:1.0,16:1.15,64:1.0",
+    "wins_vs_native_dspark": "11/25 (vs 16/25 for default alpha=1.0)",
+    "cells": {
+      "eval_60_c1_cold": {
+        "tok_per_s": 481.1,
+        "accept_length": 3.0653,
+        "raw_acceptance_pct": 58.07,
+        "ms_per_graph": 6.1317
+      },
+      "eval_60_c1_warm": {
+        "tok_per_s": 487.4,
+        "accept_length": 3.0305,
+        "raw_acceptance_pct": 57.18,
+        "ms_per_graph": 6.141
+      },
+      "eval_60_c60": {
+        "tok_per_s": 2332.1,
+        "accept_length": 2.7225,
+        "raw_acceptance_pct": 71.55,
+        "ms_per_graph": 29.8176
+      },
+      "eval_210_c16": {
+        "tok_per_s": 1543.6,
+        "accept_length": 2.6967,
+        "raw_acceptance_pct": 71.24,
+        "ms_per_graph": 21.49
+      },
+      "eval_210_c60": {
+        "tok_per_s": 2698.9,
+        "accept_length": 2.7543,
+        "raw_acceptance_pct": 70.97,
+        "ms_per_graph": 40.1571
+      },
+      "decode_0k_c1": {
+        "tok_per_s": 425.25,
+        "accept_length": 2.5691,
+        "raw_acceptance_pct": 44.32,
+        "ms_per_graph": 6.0294
+      },
+      "decode_0k_c4": {
+        "tok_per_s": 953.24,
+        "accept_length": 2.367,
+        "raw_acceptance_pct": 60.24,
+        "ms_per_graph": 9.5653
+      },
+      "decode_0k_c8": {
+        "tok_per_s": 1313.12,
+        "accept_length": 2.3465,
+        "raw_acceptance_pct": 69.59,
+        "ms_per_graph": 12.9191
+      },
+      "decode_0k_c16": {
+        "tok_per_s": 1833.42,
+        "accept_length": 2.2002,
+        "raw_acceptance_pct": 74.97,
+        "ms_per_graph": 16.4648
+      },
+      "decode_0k_c64": {
+        "tok_per_s": 3482.58,
+        "accept_length": 2.1683,
+        "raw_acceptance_pct": 77.53,
+        "ms_per_graph": 33.7162
+      },
+      "decode_32k_c1": {
+        "tok_per_s": 443.76,
+        "accept_length": 2.5734,
+        "raw_acceptance_pct": 45.17,
+        "ms_per_graph": 5.7884
+      },
+      "decode_32k_c4": {
+        "tok_per_s": 934.98,
+        "accept_length": 2.2515,
+        "raw_acceptance_pct": 58.17,
+        "ms_per_graph": 9.3087
+      },
+      "decode_32k_c8": {
+        "tok_per_s": 1303.34,
+        "accept_length": 2.2648,
+        "raw_acceptance_pct": 66.2,
+        "ms_per_graph": 12.8487
+      },
+      "decode_32k_c16": {
+        "tok_per_s": 1845.32,
+        "accept_length": 2.2106,
+        "raw_acceptance_pct": 73.47,
+        "ms_per_graph": 16.4717
+      },
+      "decode_32k_c64": {
+        "tok_per_s": 3463.87,
+        "accept_length": 2.1577,
+        "raw_acceptance_pct": 74.94,
+        "ms_per_graph": 34.4017
+      },
+      "decode_128k_c1": {
+        "tok_per_s": 430.82,
+        "accept_length": 2.5016,
+        "raw_acceptance_pct": 44.83,
+        "ms_per_graph": 5.7947
+      },
+      "decode_128k_c4": {
+        "tok_per_s": 922.24,
+        "accept_length": 2.2487,
+        "raw_acceptance_pct": 58.57,
+        "ms_per_graph": 9.2818
+      },
+      "decode_128k_c8": {
+        "tok_per_s": 1303.76,
+        "accept_length": 2.2592,
+        "raw_acceptance_pct": 68.9,
+        "ms_per_graph": 12.4443
+      },
+      "decode_128k_c16": {
+        "tok_per_s": 1816.03,
+        "accept_length": 2.1729,
+        "raw_acceptance_pct": 72.64,
+        "ms_per_graph": 16.4891
+      },
+      "decode_128k_c32": {
+        "tok_per_s": 2446.73,
+        "accept_length": 2.1815,
+        "raw_acceptance_pct": 70.5,
+        "ms_per_graph": 24.4771
+      },
+      "decode_256k_c1": {
+        "tok_per_s": 435.79,
+        "accept_length": 2.6102,
+        "raw_acceptance_pct": 44.66,
+        "ms_per_graph": 5.9767
+      },
+      "decode_256k_c4": {
+        "tok_per_s": 923.24,
+        "accept_length": 2.2414,
+        "raw_acceptance_pct": 61.24,
+        "ms_per_graph": 9.1466
+      },
+      "decode_256k_c8": {
+        "tok_per_s": 1280.0,
+        "accept_length": 2.2333,
+        "raw_acceptance_pct": 64.01,
+        "ms_per_graph": 13.1887
+      },
+      "decode_256k_c16": {
+        "tok_per_s": 1777.17,
+        "accept_length": 2.176,
+        "raw_acceptance_pct": 71.36,
+        "ms_per_graph": 17.0267
+      },
+      "decode_256k_c32": {
+        "tok_per_s": 2398.56,
+        "accept_length": 2.1759,
+        "raw_acceptance_pct": 66.5,
+        "ms_per_graph": 26.6111
       }
     }
   }

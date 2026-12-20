@@ -145,6 +145,27 @@ def test_flat_state_and_serving_weights(prefix):
         tap.FusedGlobalKVTap.from_flat_state_dict(replace(config, o_rank=18), state, prefix)
 
 
+def test_projection_cache_tracks_updates_and_preserves_checkpoint():
+    with torch.inference_mode():
+        _, fused = _trained(replace(SMALL, q_rank=19))
+        for name in ("q_down", "q_up", "o_down", "o_up"):
+            original = getattr(fused, name)
+            cached = fused._projection(name, torch.bfloat16)
+            assert cached.is_contiguous() and cached is fused._projection(name, torch.bfloat16)
+            assert original.dtype == torch.float32
+            _assert_identical(cached, original.bfloat16())
+            original.zero_()
+            _assert_zero(fused._projection(name, torch.bfloat16))
+            setattr(fused, name, torch.ones_like(original))
+            _assert_identical(fused._projection(name, torch.float16), torch.ones_like(original, dtype=torch.float16))
+        assert set(fused.state_dict()) == set(fused.config.weight_shapes())
+        loaded = tap.FusedGlobalKVTap(fused.config, **{k: v.clone() for k, v in fused.state_dict().items()})
+        cached = loaded._projection("q_up", torch.bfloat16)
+        assert cached is loaded._projection("q_up", torch.bfloat16)
+        loaded.q_up.zero_()
+        _assert_zero(loaded._projection("q_up", torch.bfloat16))
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_deepseek_b1_w8_yarn_shared_latent(dtype):
     config = GlobalKVTapConfig(hidden_dim=5120, head_dim=512, rope_head_dim=64, original_seq_len=1024)
@@ -431,6 +452,59 @@ def _check_interpreted_kernels(mode):
         _assert_zero(fused._triton_forward(x, pos, k, None, valid, None, None, None, None, None, None))
 
 
+def _check_grouped_interpreter(shared):
+    # Non-power-of-two ranks, head and row tails, multiple D fragments and uneven KV splits.
+    c = replace(
+        SMALL,
+        hidden_dim=145,
+        q_rank=23,
+        o_rank=21,
+        num_heads=4,
+        kv_mode="compressed_latent" if shared else "gqa",
+        num_kv_heads=1 if shared else 2,
+        head_dim=512 if shared else 133,
+        value_head_dim=None if shared else 19,
+        apply_inverse_rope_to_output=True,
+        kv_compress_ratio=2,
+    )
+    bridge, fused = _trained(c)
+    (x, pos, k), kwargs = _inputs(c, b=2, m=5, slots=150)
+    k = k[:, ::2]
+    v = None if shared else kwargs["donor_v"][:, ::2]
+    valid = kwargs["kv_valid"][:, ::2]
+    indices = torch.arange(74, -1, -1, dtype=torch.int32).repeat(2, 1)
+    indices[:, :2] = torch.tensor([-1, 10000])
+    lengths = torch.tensor([123, 73])
+    scale = torch.tensor([0.0, 0.5])[:, None].expand_as(pos)
+    delta = torch.randn_like(x)
+    norm = torch.randn(c.hidden_dim)
+    query = x + scale[..., None] * delta
+    expected = bridge(query, pos, k, donor_v=v, kv_valid=valid, sparse_indices=indices, committed_lengths=lengths)
+    expected = torch.nn.functional.rms_norm(expected + x, (c.hidden_dim,), norm, c.norm_eps)
+    delta[0] = torch.nan
+    for donor in (k,) if shared else (k, v):
+        donor[0, 61:] = torch.nan
+        donor[1, 36:] = torch.nan
+    actual = fused._triton_forward(x, pos, k, v, valid, indices, lengths, x, norm, delta, scale)
+    _assert_parity(actual[pos >= 0], expected[pos >= 0])
+    _assert_zero(actual[pos < 0])
+    valid.zero_()
+    _assert_zero(fused._triton_forward(x, pos, k, v, valid, indices, lengths, None, None, None, None))
+
+    # A single KV tile writes directly, including inverse rotation and inactive masking.
+    k = k[:, :15]
+    v = None if shared else v[:, :15]
+    baseline = fused._triton_forward(x, pos, k, v, None, None, None, None, None, None, None)
+    _assert_parity(baseline, bridge(x, pos, k, donor_v=v))
+    disabled = fused._triton_forward(x, pos, k, v, None, None, None, None, None, delta, torch.zeros_like(scale))
+    _assert_identical(disabled, baseline)
+    empty_v = None if shared else v[:, :0]
+    empty = fused._triton_forward(x, pos, k[:, :0], empty_v, None, indices, lengths, x, None, None, None)
+    _assert_identical(empty, torch.where((pos >= 0)[..., None], x, 0.0))
+    fused.o_up.zero_()
+    _assert_zero(fused._triton_forward(x, pos, k, v, None, None, None, None, None, None, None))
+
+
 if __name__ == "__main__":
     if os.environ.get("TRITON_INTERPRET") != "1":
         raise SystemExit("Run via pytest or set TRITON_INTERPRET=1 for the CPU kernel checks")
@@ -438,3 +512,5 @@ if __name__ == "__main__":
     with torch.no_grad():
         _check_interpreted_kernels("compressed_latent")
         _check_interpreted_kernels("gqa")
+        _check_grouped_interpreter(True)
+        _check_grouped_interpreter(False)

@@ -51,9 +51,9 @@ Common inputs are 13,642,304 bytes of BF16 weights including 16 FP32 sinks, plus
 81,920 bytes of BF16 hidden state. Output is 81,920 bytes. Positions are int64 (64
 bytes per pass). Each dense path reads a 512-byte validity mask and two 2,048-byte
 FP32 rotary slices. The baseline reads positions five times and the shared 524,288-byte
-latent twice; the fused path reads positions four times and the latent once per
-attention operation. The actual attention grid has a CTA per row and head, so cross-CTA
-reuse matters. No extra residual, final norm or steering input is charged here.
+latent twice; the four-launch model reads positions four times and the latent once per
+attention operation. No extra residual, final norm or steering input is charged here.
+The table retains the original row-kernel comparator, not the new CUDA launch count.
 
 ### Unfused six-step contract
 
@@ -100,7 +100,24 @@ two reads of 32 FP32 frequencies. This assumes direct selected indices, not a st
 lookup. The unprepared fallback instead gathers/dequantizes, runs separate norms and
 rotations, and writes BF16 scores and probabilities around two batched products.
 
-### Four standalone kernels
+### Standalone CUDA dispatch
+
+With query and value widths and both ranks at least 16, CUDA uses tiled projections
+and grouped attention. The first pass caches contiguous projection weights in the
+activation dtype. Warm up after loading or changing weights and before graph capture;
+recapture after changing weights. In-place updates invalidate versioned views.
+
+At `b1_w8`, masked RMSNorm precedes split-K Q down and reduction with rank RMSNorm.
+Q up rotates inline. Each attention tile shares keys across 16 queries. At 512 slots,
+16 partitions write FP32 numerators, peaks and masses. Only partition zero counts the
+sink. The merge rescales all partitions to one peak and applies inverse RoPE. With
+enough query tiles the attention kernel instead writes the result directly. Split-K
+O down, reduction and O up with optional residual finish the round. A requested final
+RMSNorm consumes per-tile sums of squares in one additional launch. No auxiliary
+stream is used. These extra boundaries trade scratch space for more independent CTAs;
+measure graph latency on the device rather than inferring it from logical bytes.
+
+### Original four kernels (small-geometry fallback)
 
 1. One CTA gates a row, normalizes it, streams Q-down tiles and normalizes the rank
    vector. Only `q_low` (4,096 bytes) leaves the CTA.

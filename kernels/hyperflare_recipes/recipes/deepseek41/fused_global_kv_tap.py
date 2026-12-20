@@ -120,18 +120,45 @@ class FusedGlobalKVTap(nn.Module):
         super().__init__()
         self.config = config
         device = weights["in_norm"].device
+        self._use_tc = min(config.head_dim, config.resolved_value_head_dim, config.q_rank, config.o_rank) >= 16
         for name, shape in config.weight_shapes().items():
             value = weights[name].detach()
             if value.shape != shape or not value.is_floating_point() or value.device != device:
                 raise ValueError(f"{name} must be a floating tensor of shape {shape} on {device}")
             if name == "attn_sink":
                 value = value.float()
-            # The output CTA streams rank slices across contiguous hidden channels.
-            value = value.T.contiguous().T if name == "o_up" else value.contiguous()
+            # A checkpoint loaded under inference_mode has no mutation counter. Keep a
+            # versioned FP32 master for conversions, but don't duplicate native BF16 weights.
+            if value.ndim == 2 and value.dtype == torch.float32 and value.is_inference():
+                with torch.inference_mode(False):
+                    value = value.clone(memory_format=torch.contiguous_format)
+            # Only the small-rank fallback streams o_up in transposed order.
+            value = value.T.contiguous().T if not self._use_tc and name == "o_up" else value.contiguous()
             self.register_buffer(name, value)
         self.register_buffer("_rope", _rope_table(config, device), persistent=False)
+        self._projection_cache: dict[str, tuple[Tensor, int, Tensor]] = {}
+
+    @torch.inference_mode(False)
+    def _apply(self, fn, recurse=True):
+        self._projection_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
+    def _projection(self, name: str, dtype: torch.dtype) -> Tensor:
+        """One contiguous compute view per projection, rebuilt on assignment or in-place updates."""
+        weight = getattr(self, name)
+        if weight.dtype == dtype and weight.is_contiguous():
+            return weight
+        version = None if weight.is_inference() else weight._version
+        cached = self._projection_cache.get(name)
+        if cached is not None and cached[0] is weight and cached[1] == version and cached[2].dtype == dtype:
+            return cached[2]
+        view = weight.to(dtype=dtype, memory_format=torch.contiguous_format).contiguous()
+        if version is not None:
+            self._projection_cache[name] = (weight, version, view)
+        return view
 
     @classmethod
+    @torch.inference_mode(False)
     def from_reference_bridge(cls, bridge) -> FusedGlobalKVTap:
         """Snapshot a training bridge without changing its precision, device or gradients."""
         state = {key: tensor.clone() for key, tensor in bridge.state_dict().items()}
@@ -428,34 +455,55 @@ class FusedGlobalKVTap(nn.Module):
         dk, dv = c.head_dim, c.resolved_value_head_dim
         bd = max(32, triton.next_power_of_2(d))
         pos = pos.contiguous()
-        low = x.new_empty((rows, c.q_rank))
         tensor_scale = isinstance(scale, Tensor)
-        _fused_masked_rmsnorm_q_down_q_norm_kernel[(rows,)](
-            x.contiguous(),
-            pos,
-            self.in_norm,
-            self.q_down,
-            self.q_norm,
-            low,
-            None if delta is None else delta.contiguous(),
-            scale,
-            M=m,
-            D=d,
-            R=c.q_rank,
-            EPS=c.norm_eps,
-            BD=bd,
-            BR=triton.next_power_of_2(c.q_rank),
-            BK=32,
-            TENSOR_SCALE=tensor_scale,
-            SCALE_B=scale.stride(0) if tensor_scale else 0,
-            SCALE_M=scale.stride(1) if tensor_scale else 0,
-            num_warps=8,
-            num_stages=1,
-        )
+        # The public entry point gates CUDA. The interpreter also calls this method directly.
+        if self._use_tc:
+            normalized = x.new_empty((rows, d))
+            _fused_masked_rmsnorm_steer_kernel[(rows,)](
+                x.contiguous(),
+                pos,
+                self.in_norm,
+                normalized,
+                None if delta is None else delta.contiguous(),
+                scale,
+                M=m,
+                D=d,
+                EPS=c.norm_eps,
+                BD=bd,
+                TENSOR_SCALE=tensor_scale,
+                SCALE_B=scale.stride(0) if tensor_scale else 0,
+                SCALE_M=scale.stride(1) if tensor_scale else 0,
+                num_warps=8,
+            )
+            low = _project_down(normalized, self._projection("q_down", x.dtype), self.q_norm, c.norm_eps)
+        else:
+            low = x.new_empty((rows, c.q_rank))
+            _fused_masked_rmsnorm_q_down_q_norm_kernel[(rows,)](
+                x.contiguous(),
+                pos,
+                self.in_norm,
+                self.q_down,
+                self.q_norm,
+                low,
+                None if delta is None else delta.contiguous(),
+                scale,
+                M=m,
+                D=d,
+                R=c.q_rank,
+                EPS=c.norm_eps,
+                BD=bd,
+                BR=triton.next_power_of_2(c.q_rank),
+                BK=32,
+                TENSOR_SCALE=tensor_scale,
+                SCALE_B=scale.stride(0) if tensor_scale else 0,
+                SCALE_M=scale.stride(1) if tensor_scale else 0,
+                num_warps=8,
+                num_stages=1,
+            )
         q = x.new_empty((rows, h, dk))
         _fused_q_up_donor_rope_kernel[(h, triton.cdiv(dk, 64), triton.cdiv(rows, 16))](
             low,
-            self.q_up,
+            self._projection("q_up", x.dtype),
             pos,
             self._rope,
             q,
@@ -472,7 +520,8 @@ class FusedGlobalKVTap(nn.Module):
             num_stages=2,
         )
         attended = x.new_empty((rows, h, dv))
-        _fused_sink_flash_xattn_inv_rope_kernel[(rows, h)](
+        count = k.size(1) if indices is None else indices.size(1)
+        inputs = (
             q,
             k,
             v,
@@ -482,34 +531,48 @@ class FusedGlobalKVTap(nn.Module):
             None if valid is None else valid.contiguous(),
             None if indices is None else indices.contiguous(),
             None if lengths is None else lengths.contiguous(),
+        )
+        geometry = {
+            "M": m,
+            "H": h,
+            "KV_HEADS": c.num_kv_heads,
+            "SLOTS": k.size(1),
+            "K_SEL": count if k.size(1) else 0,
+            "RATIO": c.kv_compress_ratio,
+            "K_STRIDES": k.stride(),
+            "V_STRIDES": () if v is None else v.stride(),
+            "DK": dk,
+            "DV": dv,
+            "ROT": c.rope_head_dim if c.resolved_inverse_rope else 0,
+            "LIMIT": c.max_seq_len,
+            "SCALE": dk**-0.5,
+        }
+        out = x.new_empty(x.shape)
+        residual = None if residual is None else residual.contiguous()
+        norm = None if norm is None else norm.contiguous()
+        if self._use_tc:
+            _grouped_attention(inputs, geometry, attended)
+            o_low = _project_down(attended.view(rows, h * dv), self._projection("o_down", x.dtype), None, c.norm_eps)
+            _project_output(o_low, self._projection("o_up", x.dtype), pos, residual, norm, out, c.norm_eps)
+            return out
+
+        _fused_sink_flash_xattn_inv_rope_kernel[(rows, h)](
+            *inputs,
             attended,
-            M=m,
-            H=h,
-            KV_HEADS=c.num_kv_heads,
-            SLOTS=k.size(1),
-            K_SEL=k.size(1) if indices is None else indices.size(1),
-            RATIO=c.kv_compress_ratio,
-            K_STRIDES=k.stride(),
-            V_STRIDES=() if v is None else v.stride(),
-            DK=dk,
-            DV=dv,
-            ROT=c.rope_head_dim if c.resolved_inverse_rope else 0,
-            LIMIT=c.max_seq_len,
-            SCALE=dk**-0.5,
+            **geometry,
             BLOCK_K=_BLOCK_K,
             BDK=max(2, triton.next_power_of_2(dk)),
             BDV=max(2, triton.next_power_of_2(dv)),
             num_warps=16 if max(dk, dv) > 256 else 4,
             num_stages=1,
         )
-        out = x.new_empty(x.shape)
         _fused_o_down_o_up_residual_epilogue_kernel[(rows,)](
             attended,
             self.o_down,
             self.o_up,
             pos,
-            None if residual is None else residual.contiguous(),
-            None if norm is None else norm.contiguous(),
+            residual,
+            norm,
             out,
             WIDTH=h * dv,
             D=d,
@@ -525,6 +588,179 @@ class FusedGlobalKVTap(nn.Module):
 
 
 if _TRITON_AVAILABLE:
+
+    def _project_down(x: Tensor, weight: Tensor, norm: Tensor | None, eps: float) -> Tensor:
+        rows, width = x.shape
+        rank = weight.size(0)
+        bn = 32
+        if rows <= 32:
+            bm, bk, splits = 16, 128, 16
+        elif rows <= 128:
+            bm, bk, splits = 32, 64, 4
+        else:
+            bm, bk, splits = 16, 64, 1
+        splits = min(splits, triton.cdiv(width, bk))
+        low = x.new_empty((rows, rank))
+        partial = low if splits == 1 else x.new_empty((splits, rows, rank), dtype=torch.float32)
+        _tc_splitk_gemm_kernel[(triton.cdiv(rank, bn), splits, triton.cdiv(rows, bm))](
+            x,
+            weight,
+            partial,
+            ROWS=rows,
+            N=rank,
+            K=width,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            SPLITS=splits,
+            num_warps=4,
+            num_stages=2,
+        )
+        if splits > 1 or norm is not None:
+            _reduce_rmsnorm_kernel[(rows,)](
+                partial,
+                norm,
+                low,
+                ROWS=rows,
+                R=rank,
+                EPS=eps,
+                SPLITS=splits,
+                BR=triton.next_power_of_2(rank),
+                BS=triton.next_power_of_2(splits),
+                num_warps=4,
+            )
+        return low
+
+    @triton.jit
+    def _normalized_row(
+        X,
+        InNorm,
+        Delta,
+        Scale,
+        row,
+        M: tl.constexpr,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BD: tl.constexpr,
+        TENSOR_SCALE: tl.constexpr,
+        SCALE_B: tl.constexpr,
+        SCALE_M: tl.constexpr,
+    ):
+        d = tl.arange(0, BD)
+        x = tl.load(X + row * D + d, mask=d < D, other=0.0).to(tl.float32)
+        if Delta is not None:
+            if TENSOR_SCALE:
+                scale = tl.load(Scale + (row // M) * SCALE_B + (row % M) * SCALE_M).to(tl.float32)
+            else:
+                scale = Scale
+            if scale != 0.0:
+                step = tl.load(Delta + row * D + d, mask=d < D, other=0.0).to(tl.float32)
+                x = (x + step * scale).to(X.dtype.element_ty).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
+        w = tl.load(InNorm + d, mask=d < D, other=0.0).to(tl.float32)
+        return (x * inv * w).to(X.dtype.element_ty)
+
+    @triton.jit
+    def _fused_masked_rmsnorm_steer_kernel(
+        X,
+        Pos,
+        InNorm,
+        Out,
+        Delta,
+        Scale,
+        M: tl.constexpr,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        BD: tl.constexpr,
+        TENSOR_SCALE: tl.constexpr,
+        SCALE_B: tl.constexpr,
+        SCALE_M: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        d = tl.arange(0, BD)
+        if tl.load(Pos + row) < 0:
+            tl.store(Out + row * D + d, 0.0, mask=d < D)
+            return
+        x = _normalized_row(X, InNorm, Delta, Scale, row, M, D, EPS, BD, TENSOR_SCALE, SCALE_B, SCALE_M)
+        tl.store(Out + row * D + d, x, mask=d < D)
+
+    @triton.jit
+    def _dot(a, b, acc):
+        if a.dtype == tl.float32:
+            return tl.dot(a, b, acc, input_precision="ieee")
+        return tl.dot(a, b, acc)
+
+    @triton.jit
+    def _linear_tile(
+        X,
+        W,
+        row,
+        col,
+        split,
+        ROWS: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        SPLITS: tl.constexpr,
+    ):
+        acc = tl.zeros((BM, BN), tl.float32)
+        # Interleave whole K tiles. A split never reads into its neighbour, even on ragged K.
+        for start in range(0, K, SPLITS * BK):
+            k = start + split * BK + tl.arange(0, BK)
+            a = tl.load(X + row[:, None] * K + k[None, :], mask=(row[:, None] < ROWS) & (k[None, :] < K), other=0.0)
+            w = tl.load(W + col[:, None] * K + k[None, :], mask=(col[:, None] < N) & (k[None, :] < K), other=0.0)
+            acc = _dot(a, tl.trans(w), acc)
+        return acc
+
+    @triton.jit
+    def _tc_splitk_gemm_kernel(
+        X,
+        W,
+        Partial,
+        ROWS: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        SPLITS: tl.constexpr,
+    ):
+        col = tl.program_id(0) * BN + tl.arange(0, BN)
+        split = tl.program_id(1)
+        row = tl.program_id(2) * BM + tl.arange(0, BM)
+        acc = _linear_tile(X, W, row, col, split, ROWS, N, K, BM, BN, BK, SPLITS)
+        dest = Partial + (split * ROWS + row[:, None]) * N + col[None, :]
+        tl.store(dest, acc, mask=(row[:, None] < ROWS) & (col[None, :] < N))
+
+    @triton.jit
+    def _reduce_rmsnorm_kernel(
+        Partial,
+        Norm,
+        Low,
+        ROWS: tl.constexpr,
+        R: tl.constexpr,
+        EPS: tl.constexpr,
+        SPLITS: tl.constexpr,
+        BR: tl.constexpr,
+        BS: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        r = tl.arange(0, BR)
+        s = tl.arange(0, BS)
+        parts = tl.load(
+            Partial + (s[:, None] * ROWS + row) * R + r[None, :],
+            mask=(s[:, None] < SPLITS) & (r[None, :] < R),
+            other=0.0,
+        )
+        value = tl.sum(parts.to(tl.float32), 0)
+        if Norm is not None:
+            # Match the reference linear output rounding before rank RMSNorm.
+            value = value.to(Low.dtype.element_ty).to(tl.float32)
+            inv = tl.rsqrt(tl.sum(value * value, 0) / R + EPS)
+            value = value * inv * tl.load(Norm + r, mask=r < R, other=0.0).to(tl.float32)
+        tl.store(Low + row * R + r, value, mask=r < R)
 
     @triton.jit
     def _fused_masked_rmsnorm_q_down_q_norm_kernel(
@@ -553,19 +789,7 @@ if _TRITON_AVAILABLE:
             tl.store(Low + row * R + r, 0.0, mask=r < R)
             return
 
-        d = tl.arange(0, BD)
-        x = tl.load(X + row * D + d, mask=d < D, other=0.0).to(tl.float32)
-        if Delta is not None:
-            if TENSOR_SCALE:
-                scale = tl.load(Scale + (row // M) * SCALE_B + (row % M) * SCALE_M).to(tl.float32)
-            else:
-                scale = Scale
-            if scale != 0.0:
-                step = tl.load(Delta + row * D + d, mask=d < D, other=0.0).to(tl.float32)
-                x = (x + step * scale).to(X.dtype.element_ty).to(tl.float32)
-        inv = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
-        w = tl.load(InNorm + d, mask=d < D, other=0.0).to(tl.float32)
-        normalized = (x * inv * w).to(X.dtype.element_ty)
+        normalized = _normalized_row(X, InNorm, Delta, Scale, row, M, D, EPS, BD, TENSOR_SCALE, SCALE_B, SCALE_M)
 
         # Retain the whole row in the CTA; stream only the projection weights.
         partial = tl.zeros((BR, BK), tl.float32)
@@ -633,12 +857,278 @@ if _TRITON_AVAILABLE:
             up = tl.load(
                 Up + (head * DK + col[:, None]) * R + r[None, :], mask=valid[:, None] & (r[None, :] < R), other=0.0
             )
-            acc = tl.dot(low, tl.trans(up.to(low.dtype)), acc, input_precision="ieee")
+            acc = _dot(low, tl.trans(up.to(low.dtype)), acc)
         out = acc.to(Q.dtype.element_ty).to(tl.float32)
         if ROT > 0 and first + BN > DK - ROT:
             out = _rotate_tail_tile(out, pos, Table, first, DK, ROT, LIMIT, 1, BM, BN)
         addr = Q + (row[:, None] * H + head) * DK + col[None, :]
         tl.store(addr, tl.where(pos[:, None] >= 0, out, 0.0), mask=(row[:, None] < ROWS) & valid[None, :])
+
+    def _grouped_attention(inputs: tuple, geometry: dict, attended: Tensor) -> None:
+        rows, h, dv = attended.shape
+        m, n = geometry["M"], geometry["KV_HEADS"]
+        groups = (rows // m) * n
+        bq = 16
+        tiles = triton.cdiv(m * (h // n), bq)
+        q, k, v, _, pos, table, _, _, _ = inputs
+        width = max(geometry["DK"], dv)
+        bd = min(128, triton.next_power_of_2(width))
+        # The 64 x 512 native tile needs eight warps to avoid spilling. IEEE and
+        # mixed-dtype tiles use FP32 operands and need a smaller working set.
+        ieee = q.dtype == torch.float32 or k.dtype != q.dtype or (v is not None and v.dtype != q.dtype)
+        if width > 512 or (ieee and width > 256):
+            bk = 16
+        elif ieee or groups * tiles < 16:
+            bk = 32
+        else:
+            bk = _BLOCK_K
+        # Partition KV only while query tiles alone cannot fill a wave of CTAs.
+        splits = min(16, triton.cdiv(128, groups * tiles), max(1, triton.cdiv(geometry["K_SEL"], bk)))
+        partial, stats = attended, None
+        if splits > 1:
+            partial = attended.new_empty((splits, rows * h, dv), dtype=torch.float32)
+            stats = attended.new_empty((2, splits, rows * h), dtype=torch.float32)
+        _fused_sink_flash_xattn_inv_rope_tc_kernel[(groups, tiles, splits)](
+            *inputs,
+            partial,
+            stats,
+            **geometry,
+            QUERIES=rows * h,
+            BQ=bq,
+            BK=bk,
+            BD=bd,
+            SPLITS=splits,
+            num_warps=8 if width > 256 else 4,
+            num_stages=1,
+        )
+        if splits > 1:
+            _merge_sink_attention_kernel[(rows * h, triton.cdiv(dv, bd))](
+                partial,
+                stats,
+                pos,
+                table,
+                attended,
+                QUERIES=rows * h,
+                H=h,
+                DV=dv,
+                ROT=geometry["ROT"],
+                LIMIT=geometry["LIMIT"],
+                SPLITS=splits,
+                BS=triton.next_power_of_2(splits),
+                BD=bd,
+                num_warps=4,
+            )
+
+    @triton.jit
+    def _selected_slots(Valid, Indices, batch, col, limit, K_SEL: tl.constexpr):
+        keep = col < K_SEL
+        if Valid is not None:
+            keep = keep & (tl.load(Valid + batch * K_SEL + col, mask=keep, other=0) != 0)
+        if Indices is not None:
+            slot = tl.load(Indices + batch * K_SEL + col, mask=keep, other=-1)
+        else:
+            slot = col
+        keep = keep & (slot >= 0) & (slot < limit)
+        return tl.where(keep, slot, 0).to(tl.int64), keep
+
+    @triton.jit
+    def _store_attended(
+        Attended,
+        Table,
+        result,
+        query,
+        pos,
+        first,
+        valid,
+        DV: tl.constexpr,
+        ROT: tl.constexpr,
+        LIMIT: tl.constexpr,
+        BQ: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        d = first + tl.arange(0, BD)
+        if ROT > 0 and first + BD > DV - ROT:
+            result = result.to(Attended.dtype.element_ty).to(tl.float32)
+            result = _rotate_tail_tile(result, pos, Table, first, DV, ROT, LIMIT, -1, BQ, BD)
+        tl.store(
+            Attended + query[:, None] * DV + d[None, :],
+            tl.where(pos[:, None] >= 0, result, 0.0),
+            mask=valid[:, None] & (d[None, :] >= 0) & (d[None, :] < DV),
+        )
+
+    @triton.jit
+    def _fused_sink_flash_xattn_inv_rope_tc_kernel(
+        Q,
+        K,
+        V,
+        Sink,
+        Pos,
+        Table,
+        Valid,
+        Indices,
+        Lengths,
+        Out,
+        Stats,
+        M: tl.constexpr,
+        H: tl.constexpr,
+        KV_HEADS: tl.constexpr,
+        SLOTS: tl.constexpr,
+        K_SEL: tl.constexpr,
+        RATIO: tl.constexpr,
+        K_STRIDES: tl.constexpr,
+        V_STRIDES: tl.constexpr,
+        DK: tl.constexpr,
+        DV: tl.constexpr,
+        ROT: tl.constexpr,
+        LIMIT: tl.constexpr,
+        SCALE: tl.constexpr,
+        QUERIES: tl.constexpr,
+        BQ: tl.constexpr,
+        BK: tl.constexpr,
+        BD: tl.constexpr,
+        SPLITS: tl.constexpr,
+    ):
+        group: tl.constexpr = H // KV_HEADS
+        batch = tl.program_id(0) // KV_HEADS
+        kv_head = tl.program_id(0) % KV_HEADS
+        local = tl.program_id(1) * BQ + tl.arange(0, BQ)
+        split = tl.program_id(2)
+        row = batch * M + local // group
+        head = kv_head * group + local % group
+        query = row * H + head
+        valid = local < M * group
+        pos = tl.load(Pos + row, mask=valid, other=-1)
+        live = pos >= 0
+        if Lengths is not None:
+            limit = tl.minimum(SLOTS, tl.maximum(0, tl.load(Lengths + batch)) // RATIO)
+        else:
+            limit = SLOTS
+
+        # Keep each Q fragment across the KV loop. Left padding keeps odd-width rotary pairs intact.
+        q = ()
+        for i in tl.static_range(tl.cdiv(DK, BD)):
+            d = i * BD - DK % 2 + tl.arange(0, BD)
+            a = tl.load(
+                Q + query[:, None] * DK + d[None, :],
+                mask=live[:, None] & (d[None, :] >= 0) & (d[None, :] < DK),
+                other=0.0,
+            )
+            if Q.dtype.element_ty != K.dtype.element_ty:
+                a = a.to(tl.float32)
+            q += (a,)
+        acc = ()
+        for j in tl.static_range(tl.cdiv(DV, BD)):
+            acc += (tl.zeros((BQ, BD), tl.float32),)
+        # All splits use the sink as a finite lower bound; only split zero counts its mass.
+        peak = tl.load(Sink + head).to(tl.float32)
+        mass = tl.full((BQ,), 1.0, tl.float32) * (split == 0).to(tl.float32)
+        for start in range(0, K_SEL, BK * SPLITS):
+            col = start + split * BK + tl.arange(0, BK)
+            slot, keep = _selected_slots(Valid, Indices, batch, col, limit, K_SEL)
+            base = batch * K_STRIDES[0] + slot * K_STRIDES[1] + kv_head * K_STRIDES[-2]
+            keys = ()
+            s = tl.zeros((BQ, BK), tl.float32)
+            for i in tl.static_range(tl.cdiv(DK, BD)):
+                d = i * BD - DK % 2 + tl.arange(0, BD)
+                key = tl.load(
+                    K + base[:, None] + d[None, :] * K_STRIDES[-1],
+                    mask=keep[:, None] & (d[None, :] >= 0) & (d[None, :] < DK),
+                    other=0.0,
+                )
+                key = key.to(q[i].dtype)
+                s = _dot(q[i], tl.trans(key), s)
+                if V is None:
+                    keys += (key,)
+            s = tl.where(live[:, None] & keep[None, :], s * SCALE, -float("inf"))
+            new_peak = tl.maximum(peak, tl.max(s, 1))
+            alpha = tl.exp(peak - new_peak)
+            p = tl.exp(s - new_peak[:, None])
+            mass = mass * alpha + tl.sum(p, 1)
+            peak = new_peak
+            updated = ()
+            for j in tl.static_range(tl.cdiv(DV, BD)):
+                if V is None:
+                    values = keys[j]
+                else:
+                    vbase = batch * V_STRIDES[0] + slot * V_STRIDES[1] + kv_head * V_STRIDES[2]
+                    vdim = j * BD - DV % 2 + tl.arange(0, BD)
+                    values = tl.load(
+                        V + vbase[:, None] + vdim[None, :] * V_STRIDES[3],
+                        mask=keep[:, None] & (vdim[None, :] >= 0) & (vdim[None, :] < DV),
+                        other=0.0,
+                    )
+                    if V.dtype.element_ty != Q.dtype.element_ty:
+                        values = values.to(tl.float32)
+                hi = p.to(values.dtype)
+                tile = _dot(hi, values, acc[j] * alpha[:, None])
+                if values.dtype == tl.bfloat16:
+                    # A single BF16 probability rounding exceeds the bridge's error budget.
+                    lo = (p - hi.to(tl.float32)).to(tl.bfloat16)
+                    tile = _dot(lo, values, tile)
+                updated += (tile,)
+            acc = updated
+
+        offset = split * QUERIES + query
+        if Stats is not None:
+            tl.store(Stats + offset, peak, mask=valid)
+            tl.store(Stats + SPLITS * QUERIES + offset, mass, mask=valid)
+        for j in tl.static_range(tl.cdiv(DV, BD)):
+            first = j * BD - DV % 2
+            if Stats is not None:
+                vd = first + tl.arange(0, BD)
+                tl.store(
+                    Out + offset[:, None] * DV + vd[None, :],
+                    acc[j],
+                    mask=valid[:, None] & (vd[None, :] >= 0) & (vd[None, :] < DV),
+                )
+            else:
+                _store_attended(Out, Table, acc[j] / mass[:, None], query, pos, first, valid, DV, ROT, LIMIT, BQ, BD)
+
+    @triton.jit
+    def _merge_sink_attention_kernel(
+        Partial,
+        Stats,
+        Pos,
+        Table,
+        Attended,
+        QUERIES: tl.constexpr,
+        H: tl.constexpr,
+        DV: tl.constexpr,
+        ROT: tl.constexpr,
+        LIMIT: tl.constexpr,
+        SPLITS: tl.constexpr,
+        BS: tl.constexpr,
+        BD: tl.constexpr,
+    ):
+        query = tl.program_id(0)
+        first = tl.program_id(1) * BD - DV % 2
+        d = first + tl.arange(0, BD)
+        s = tl.arange(0, BS)
+        offset = s * QUERIES + query
+        peak = tl.load(Stats + offset, mask=s < SPLITS, other=-float("inf"))
+        mass = tl.load(Stats + SPLITS * QUERIES + offset, mask=s < SPLITS, other=0.0)
+        alpha = tl.exp(peak - tl.max(peak, 0))
+        parts = tl.load(
+            Partial + offset[:, None] * DV + d[None, :],
+            mask=(s[:, None] < SPLITS) & (d[None, :] >= 0) & (d[None, :] < DV),
+            other=0.0,
+        )
+        result = tl.sum(parts * alpha[:, None], 0) / tl.sum(mass * alpha, 0)
+        pos = tl.load(Pos + query // H)
+        _store_attended(
+            Attended,
+            Table,
+            result[None, :],
+            query[None],
+            pos[None],
+            first,
+            (query < QUERIES)[None],
+            DV,
+            ROT,
+            LIMIT,
+            1,
+            BD,
+        )
 
     @triton.jit
     def _fused_sink_flash_xattn_inv_rope_kernel(
@@ -690,15 +1180,7 @@ if _TRITON_AVAILABLE:
         acc = tl.zeros((BDV,), tl.float32)
         for start in range(0, K_SEL, BLOCK_K):
             col = start + tl.arange(0, BLOCK_K)
-            keep = col < K_SEL
-            if Valid is not None:
-                keep = keep & (tl.load(Valid + batch * K_SEL + col, mask=keep, other=0) != 0)
-            if Indices is not None:
-                slot = tl.load(Indices + batch * K_SEL + col, mask=keep, other=-1)
-            else:
-                slot = col
-            keep = keep & (slot >= 0) & (slot < limit)
-            safe = tl.where(keep, slot, 0).to(tl.int64)
+            safe, keep = _selected_slots(Valid, Indices, batch, col, limit, K_SEL)
             base = batch * K_STRIDES[0] + safe * K_STRIDES[1] + kv_head * K_STRIDES[-2]
             keys = tl.load(
                 K + base[:, None] + dk[None, :] * K_STRIDES[-1],
@@ -729,6 +1211,105 @@ if _TRITON_AVAILABLE:
             )
             result = tl.reshape(rotated, (BDV,))
         tl.store(out, result, mask=(dv >= 0) & (dv < DV))
+
+    def _project_output(
+        low: Tensor,
+        weight: Tensor,
+        pos: Tensor,
+        residual: Tensor | None,
+        norm: Tensor | None,
+        out: Tensor,
+        eps: float,
+    ) -> None:
+        rows, rank = low.shape
+        d = weight.size(0)
+        bm = 16 if rows <= 32 else 32
+        bn = 32 if rows <= 16 else 64
+        tiles = triton.cdiv(d, bn)
+        ss = None if norm is None else low.new_empty((rows, tiles), dtype=torch.float32)
+        _fused_o_up_residual_tc_kernel[(tiles, triton.cdiv(rows, bm))](
+            low,
+            weight,
+            pos,
+            residual,
+            out,
+            ss,
+            ROWS=rows,
+            D=d,
+            R=rank,
+            BM=bm,
+            BN=bn,
+            BK=64,
+            num_warps=4,
+            num_stages=2,
+        )
+        if norm is not None:
+            _final_rmsnorm_kernel[(rows,)](
+                out,
+                ss,
+                norm,
+                pos,
+                D=d,
+                EPS=eps,
+                TILES=tiles,
+                BD=triton.next_power_of_2(d),
+                BT=triton.next_power_of_2(tiles),
+                num_warps=8,
+            )
+
+    @triton.jit
+    def _fused_o_up_residual_tc_kernel(
+        Low,
+        W,
+        Pos,
+        Residual,
+        Out,
+        SS,
+        ROWS: tl.constexpr,
+        D: tl.constexpr,
+        R: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        tile = tl.program_id(0)
+        d = tile * BN + tl.arange(0, BN)
+        row = tl.program_id(1) * BM + tl.arange(0, BM)
+        acc = _linear_tile(Low, W, row, d, 0, ROWS, D, R, BM, BN, BK, 1)
+        result = acc.to(Out.dtype.element_ty).to(tl.float32)
+        live = tl.load(Pos + row, mask=row < ROWS, other=-1) >= 0
+        offsets = row[:, None] * D + d[None, :]
+        active = live[:, None] & (d[None, :] < D)
+        if Residual is not None:
+            res = tl.load(Residual + offsets, mask=active, other=0.0).to(tl.float32)
+            result = (res + result).to(Out.dtype.element_ty).to(tl.float32)
+        result = tl.where(active, result, 0.0)
+        tl.store(Out + offsets, result, mask=(row[:, None] < ROWS) & (d[None, :] < D))
+        if SS is not None:
+            tl.store(SS + row * tl.cdiv(D, BN) + tile, tl.sum(result * result, 1), mask=row < ROWS)
+
+    @triton.jit
+    def _final_rmsnorm_kernel(
+        Out,
+        SS,
+        Norm,
+        Pos,
+        D: tl.constexpr,
+        EPS: tl.constexpr,
+        TILES: tl.constexpr,
+        BD: tl.constexpr,
+        BT: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        if tl.load(Pos + row) < 0:
+            return
+        t = tl.arange(0, BT)
+        sums = tl.load(SS + row * TILES + t, mask=t < TILES, other=0.0)
+        inv = tl.rsqrt(tl.sum(sums, 0) / D + EPS)
+        d = tl.arange(0, BD)
+        x = tl.load(Out + row * D + d, mask=d < D, other=0.0).to(tl.float32)
+        w = tl.load(Norm + d, mask=d < D, other=0.0).to(tl.float32)
+        tl.store(Out + row * D + d, x * inv * w, mask=d < D)
 
     @triton.jit
     def _fused_o_down_o_up_residual_epilogue_kernel(
@@ -802,6 +1383,7 @@ def analyze_tap_launch_profile(
 ) -> dict[str, TapLaunchProfile]:
     """Count logical bytes for a live delta-only round, assuming reuse within each kernel.
 
+    The four-launch profile models the original row kernels, not the split-K CUDA dispatch.
     BF16 inputs, activations and weights; FP32 sinks, scores, probabilities, rotary pairs
     and split partials. Each named intermediate is written once and consumed once. The
     prepared path counts MLA as one opaque operation and uses 288-byte packed records

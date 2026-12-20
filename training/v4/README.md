@@ -1,6 +1,6 @@
 # LocalSpark v4 Training & Evaluation Pipeline (`DeepSeek-V4.1-Flash-1214`)
 
-Sanitized, reproducible training, Stage-0 warm-start, merging, LiteTree recalibration, and evaluation scripts for **LocalSpark v4** on `8x NVIDIA H100 80GB SXM5` (compute donated by **Lambda Labs**).
+Sanitized, reproducible training, Stage-0 warm-start, merging, LiteTree recalibration, and evaluation scripts for **LocalSpark v4** on `8x NVIDIA H100 80GB SXM5` (compute donated by **Lambda Inc.**).
 
 ## Pipeline Components
 
@@ -19,5 +19,5 @@ Sanitized, reproducible training, Stage-0 warm-start, merging, LiteTree recalibr
 
 ## Credits
 
-- **Compute donation:** **Lambda Labs** (`lambda.ai`) donated the `8x NVIDIA H100 80GB SXM5` GPU compute used for corpus feature capture, Stage-0 warm-start initialization, Stage-1A/1B training and ablations, LiteTree v4 recalibration, and online `T=1.0` evaluation.
+- **Compute donation:** **Lambda Inc.** (`lambda.ai`) donated the `8x NVIDIA H100 80GB SXM5` GPU compute used for corpus feature capture, Stage-0 warm-start initialization, Stage-1A/1B training and ablations, LiteTree v4 recalibration, and online `T=1.0` evaluation.
 - **Right-widening index idea:** **Repne Scasb on Discord** proposed right-widening sparse indexer top-k peaks to cover multi-token speculative continuations (`L36_widen8`).

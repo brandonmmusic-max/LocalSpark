@@ -1,8 +1,8 @@
 # Announcing LocalSpark for Hyperflare v0.7.7: Beating Native DSpark Across 0K to 256K Context—Zero Base-Weight Changes, Zero Extra KV VRAM, and Open Recipe for Any Global-KV Model
 
-**Signed, anonymously verified, and live on Hugging Face and GitHub: how a zero-VRAM read-only GlobalKVTap bridge, dual-context distillation on Lambda Labs 8x H100s, and SM120 microsecond latency engineering beat Native DSpark across 0K to 256K context while clearing 90/90 reasoning, 240/240 agentic tool-calling, 82.59% BFCL v4 at C=60 (7/7 categories), and 8/8 concurrent vision.**
+**Signed, anonymously verified, and live on Hugging Face and GitHub: how a zero-VRAM read-only GlobalKVTap bridge, dual-context distillation on Lambda Inc. 8x H100s, and SM120 microsecond latency engineering beat Native DSpark across 0K to 256K context while clearing 90/90 reasoning, 240/240 agentic tool-calling, 82.59% BFCL v4 at C=60 (7/7 categories), and 8/8 concurrent vision.**
 
-*Huge thank you to **Lambda Labs** (`@LambdaAPI`) for generously donating the 8x NVIDIA H100 80GB SXM5 compute that powered all online distillation, MTP + GlobalKVTap training, and LiteTree optimization for this release.*
+*Huge thank you to **Lambda Inc.** (`@LambdaAPI`) for generously donating the 8x NVIDIA H100 80GB SXM5 compute that powered all online distillation, MTP + GlobalKVTap training, and LiteTree optimization for this release.*
 
 ---
 
@@ -90,15 +90,15 @@ Because speculative decoding is only useful if it is rock-solid under real agent
 
 ---
 
-## Inside the Engineering: GlobalKVTap, Lambda Labs 8x H100 Distillation & Microsecond SM120 Latency Parity
+## Inside the Engineering: GlobalKVTap, Lambda Inc. 8x H100 Distillation & Microsecond SM120 Latency Parity
 
 ### 1. GlobalKVTap: Zero-VRAM, Zero-AllReduce Global KV Cross-Attention
 
 Inside `mtp.2`, LocalSpark inserts a 7-tensor (`6,821,136` params, `13.01 MiB` in BF16 + FP32 `attn_sink`), 16-head, `rank=256` read-only cross-attention bridge that reads **target layer 20's frozen compressed global KV cache** indexed directly by **target layer 36's already-computed top-512 sparse DSA indices**. Because it is replicated across TP4 ranks and never writes to KV memory, it adds **zero KV cache VRAM** and **zero TP AllReduce traffic**. Zero-initializing its output projection `o_up` gives exact `0-ULP` parity with Native DSpark at step 0 and smooth convergence to Frobenius norm `1.4176` (`sigmoid(attn_sink)` `0.5013`).
 
-### 2. Dual Short- and Long-Context Distillation on Lambda Labs 8x H100 SXM5
+### 2. Dual Short- and Long-Context Distillation on Lambda Inc. 8x H100 SXM5
 
-Using **8x NVIDIA H100 80GB SXM5** compute generously donated by **Lambda Labs**, we captured frozen target features, layer-20 global KV slices, and layer-36 sparse indices over online `T=1.0` rollouts generated directly by DeepSeek-V4.1-Flash-1214 across NVIDIA Nemotron Post-Training v2 (`math`, `code`, `chat`, `stem`) and Nemotron-Cascade-2 (`SFT`, `RL`). Training both short (`<=4K`) and long (`16K–64K+`) contexts jointly prevented short-context drift while waking up GlobalKVTap:
+Using **8x NVIDIA H100 80GB SXM5** compute generously donated by **Lambda Inc.**, we captured frozen target features, layer-20 global KV slices, and layer-36 sparse indices over online `T=1.0` rollouts generated directly by DeepSeek-V4.1-Flash-1214 across NVIDIA Nemotron Post-Training v2 (`math`, `code`, `chat`, `stem`) and Nemotron-Cascade-2 (`SFT`, `RL`). Training both short (`<=4K`) and long (`16K–64K+`) contexts jointly prevented short-context drift while waking up GlobalKVTap:
 
 - **Stage 1 MTP + GlobalKVTap (`1,500` cached FP8 steps, `768,000` units, `10.4 min` cached wall, `17.04 GiB/GPU` peak):** short-context `T=1.0` validation AL `3.2328 -> 3.4362` (`+0.2035`), long-context validation AL `5.0211 -> 5.2959` (`+0.2748`), dual score `4.1269 -> 4.3661`, val loss `1.2273 -> 1.0407`. Merged 13 MTP modules to FP8 `32x32` + BF16 heads (`mean_rel_fwd_err = 0.00865`).
 - **8-Node Depth-7 Markov-Fused LiteTree (`63,381` train steps, 14-epoch SWA + EMA `0.995`):** held-out validation AL `3.2237 -> 3.2948` (`+0.0710`, KL `0.9734 -> 0.6969`), held-out test AL (`n=6,063`) `3.2395 -> 3.3066` (`+0.0671`).
@@ -136,7 +136,7 @@ We also published a complete, model-agnostic engineering specification and runna
 - **Full Open-Source Repository, Kernels, Charts, Recipe & Archived `v1` Results (GitHub):** `https://github.com/brandonmmusic-max/LocalSpark`
 
 **Credits:**
-- **Lambda Labs (`@LambdaAPI`)** for generously donating the **8x NVIDIA H100 80GB SXM5** compute that powered all distillation and LiteTree training.
+- **Lambda Inc. (`@LambdaAPI`)** for generously donating the **8x NVIDIA H100 80GB SXM5** compute that powered all distillation and LiteTree training.
 - **DeepSeek AI** for `DeepSeek-V4.1-Flash-1214` (MIT).
 - **NVIDIA NVLabs** (`SoloSpec`) for the expected-length and LiteTree foundation.
 - **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference`), **Local Inference Lab** (`hyperflare-recipes` & `flashinfer`/`b12x`), **Luke Alonso** (`@lukealonso`), **Martin Vit** (`voipmonitor`), **Jason Cook**, and the **NVIDIA Nemotron** open dataset team.

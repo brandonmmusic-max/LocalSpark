@@ -43,7 +43,7 @@
     "recipes": "hyperflare-recipes (local-inference-lab/hyperflare-recipes main 62f71150 + LocalSpark v4 pre_mtp1_ffn & L36_widen8 50db97ba / a897f0d7)",
     "package_build_id": "gb202-tp4-202612201558",
     "sampling": "Default temperature=1.0, top_p=1.0, --mtp-draft-tokens 7 --mtp-adaptive-verification (alpha=1.0)",
-    "training_compute": "Lambda Labs donated 8x NVIDIA H100 80GB SXM5",
+    "training_compute": "Lambda Inc. donated 8x NVIDIA H100 80GB SXM5",
     "index_right_widening_credit": "Repne Scasb on Discord (right-widening sparse indexer top-k peaks for multi-token suffix coverage, implemented as L36_widen8)"
   },
   "architecture_v4": {
@@ -6039,7 +6039,7 @@
     }
   },
   "h100_v4_training_and_ablations": {
-    "compute": "Lambda Labs donated 8x NVIDIA H100 80GB SXM5",
+    "compute": "Lambda Inc. donated 8x NVIDIA H100 80GB SXM5",
     "corpus_manifest": {
       "train_seqs": 10192,
       "train_est_windows": 165066,

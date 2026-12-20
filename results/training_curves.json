@@ -1,6 +1,6 @@
 {
   "schema_version": "2.0",
-  "compute": "Lambda Labs donated 8x NVIDIA H100 80GB SXM5",
+  "compute": "Lambda Inc. donated 8x NVIDIA H100 80GB SXM5",
   "stage1_mtp_distillation": {
     "steps": 1500,
     "units_per_step": 512,

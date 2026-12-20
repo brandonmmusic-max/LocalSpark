@@ -48,7 +48,7 @@ Exact memory accounting on `2x` 96 GiB NVIDIA RTX PRO 6000 Blackwell Workstation
 
 ### Conditions and Measurement Protocol
 
-- **Training hardware:** `8x` NVIDIA H100 80GB SXM5 compute donated by Lambda Labs (`DP=8`, `512` windows/step, `1,500` steps/arm, `L=7` autoregressive unroll, `r=64, alpha=128` `1x32` UE8M0 MXFP8 QAT LoRA on `7` MXFP8 MTP linears, BF16 LoRA on `routed_expert_{down,up}_proj`, trainable MTP RMSNorm scales).
+- **Training hardware:** `8x` NVIDIA H100 80GB SXM5 compute donated by Lambda Inc. (`DP=8`, `512` windows/step, `1,500` steps/arm, `L=7` autoregressive unroll, `r=64, alpha=128` `1x32` UE8M0 MXFP8 QAT LoRA on `7` MXFP8 MTP linears, BF16 LoRA on `routed_expert_{down,up}_proj`, trainable MTP RMSNorm scales).
 - **On-policy rollout corpus:** `31,605` target-generated prompts sampled at Mistral serving defaults (`T=1.0, top_p=1.0, min_p=0.005`, zero failures): `25,000` short/medium stratified Nemotron prompts, `4,000` multi-turn and function-calling prompts (`ultrachat_200k`, `hermes-function-calling-v1`), and `2,605` long-context prompts (`16K` to `56K` tokens from `LongAlign-10k`, packed `govreport-summarization`, and `SWE-smith-trajectories`), captured across `616` FP8 donor-tap shards (`~131M` tokens).
 - **Zero-leakage serving-exact evaluation:** Strictly decontaminated `eval_60` (`60` short/medium sequences, `720` anchors) and `eval_long_30` (`30` sequences `16K` to `56K`, `360` anchors). Every merged `1x32` UE8M0 MXFP8 overlay recomputes committed prefix MTP keys and values across `[0 .. T-2]` before scoring against exact full-vocabulary (`262,144`) FP32 teacher distributions.
 
@@ -197,7 +197,7 @@ Because target weights are strictly frozen and Hyperflare executes exact multi-r
 ## 7. Credits
 
 - **Base model:** Mistral AI (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, revision `9cd610c3`, Mistral 5 Ecosystem Open-Weight License). Target backbone, Pixtral vision tower, tokenizer, and initial MTP weights remain frozen.
-- **Training compute donation:** **Lambda Labs** (`lambda.ai`) donated the `8x` NVIDIA H100 80GB SXM5 compute used for on-policy rollout capture, Block-22 V-decoder warm-start, 8-arm online distillation, and serving-exact evaluation.
+- **Training compute donation:** **Lambda Inc.** (`lambda.ai`) donated the `8x` NVIDIA H100 80GB SXM5 compute used for on-policy rollout capture, Block-22 V-decoder warm-start, 8-arm online distillation, and serving-exact evaluation.
 - **Speculative training foundation:** NVIDIA NVLabs **SoloSpec** (`NVlabs/SoloSpec`, MIT License) for the expected-length speculative training objective, and **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference`, Apache-2.0) for the `v0.7.7` runtime, adaptive verification, and vocabulary-parallel exact rejection sampling.
 - **Recipes and SM120 kernels:** **Local Inference Lab** (`local-inference-lab/hyperflare-recipes` and `local-inference-lab/flashinfer` / `b12x`, Apache-2.0, including `llm-inference-bench` and `lil-bench`). The stacked `mode_b_stacked_d7` 600 W evaluation incorporates open SM120 optimization PRs authored by **`aliasocracy`** (`flashinfer` `#607`/`#610`/`#616`, `hyperflare-recipes` `#552`/`#561`/`#556`/`#557`/`#543`), **`lukealonso`** (`hyperflare-recipes` `#572`), **`WynnD`** (`hyperflare-recipes` `#514`), **`kirillbilchenko`** (`flashinfer` `#603`), and **`fernandaspets`** (`flashinfer` `#535`).
 - **LocalSpark Mistral 5 architecture, placement ablation, local-window ring MTP, SM120 Triton kernels, evaluation, and qualification:** Brandon M. Music (Local Inference Lab).

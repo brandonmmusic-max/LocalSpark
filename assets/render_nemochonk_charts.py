@@ -321,7 +321,7 @@ def render_architecture_and_placement(data: dict) -> None:
       <div class="header">
         <div class="title-block">
           <h1>LocalSpark on Mistral 5 NemoChonk-Nano-95B: Architecture &amp; Placement Ablation</h1>
-          <div class="sub">40-block hybrid (32 GDP + 8 NoPE Sparse MQA · 28 Shortcut Latent MoE) · 8-arm serving-exact H100 evaluation (Lambda Labs donated 8x H100)</div>
+          <div class="sub">40-block hybrid (32 GDP + 8 NoPE Sparse MQA · 28 Shortcut Latent MoE) · 8-arm serving-exact H100 evaluation (Lambda Inc. donated 8x H100)</div>
         </div>
         <div class="badge green">100% Frozen Target · -{mem['page_vram_reduction_pct']:.2f}% KV Page · +{kv['mode_b_vs_stock_d7_expansion_pct']:.2f}% Live KV</div>
       </div>
@@ -488,7 +488,7 @@ def render_architecture_and_placement(data: dict) -> None:
       </div>
 
       <div class="footer">
-        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Lambda Labs donated 8x H100 SXM5</span>
+        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Lambda Inc. donated 8x H100 SXM5</span>
         <span>Built on Mistral AI NemoChonk-Nano-95B, NVIDIA SoloSpec &amp; Hyperflare v0.7.7, hyperflare-recipes &amp; b12x</span>
       </div>
     </div></body></html>"""
@@ -912,7 +912,7 @@ def render_600w_and_tetris(data: dict) -> None:
 
       <div class="footer">
         <span>Zero throttling at 600 W (GPU clocks: ok) · Stacked build requires separate release-gate qualification before signing</span>
-        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Open PRs: aliasocracy, lukealonso, WynnD, kirillbilchenko, fernandaspets · Lambda Labs</span>
+        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Open PRs: aliasocracy, lukealonso, WynnD, kirillbilchenko, fernandaspets · Lambda Inc.</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "nemochonk_600w_and_tetris.png", 1280, 878)
@@ -1059,7 +1059,7 @@ def render_qualification_gamut(data: dict) -> None:
 
       <div class="footer">
         <span>Target backbone is 100% frozen; Hyperflare runs exact multi-rank vocabulary-parallel rejection sampling at T=1.0</span>
-        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Lambda Labs donated 8x H100 SXM5</span>
+        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Lambda Inc. donated 8x H100 SXM5</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "nemochonk_qualification_gamut.png", 1280, 695)

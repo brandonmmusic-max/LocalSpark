@@ -72,7 +72,7 @@
     }
   },
   "h100_training_and_ablation": {
-    "compute": "8x NVIDIA H100 80GB SXM5 (donated by Lambda Labs)",
+    "compute": "8x NVIDIA H100 80GB SXM5 (donated by Lambda Inc.)",
     "training_config": {
       "dp": 8,
       "windows_per_step": 512,

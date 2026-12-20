@@ -232,7 +232,7 @@ def render_architecture(bench: dict) -> None:
       <div class="header">
         <div class="title-block">
           <h1>LocalSpark v4: Pre-FFN GlobalKVTap + L36_widen8 + LiteTree (Hyperflare v0.7.7)</h1>
-          <div class="sub">Lossless speculative decoding for DeepSeek-V4.1-Flash-1214 (4x RTX PRO 6000 Blackwell SM120 TP4 · Compute donated by Lambda Labs)</div>
+          <div class="sub">Lossless speculative decoding for DeepSeek-V4.1-Flash-1214 (4x RTX PRO 6000 Blackwell SM120 TP4 · Compute donated by Lambda Inc.)</div>
         </div>
         <div class="badge green">100% Frozen Target · {hw['captured_graphs_per_rank']} Graphs/Rank · 22.11M KV</div>
       </div>
@@ -258,7 +258,7 @@ def render_architecture(bench: dict) -> None:
       <div class="card pipe-card">
         <div class="card-title">
           <span>End-to-End LocalSpark v4 SM120 Pipeline (gb202-tp4-202612201558 · {hw['loaded_vram_per_gpu_gib']:.2f} GiB/GPU · PCIe RO=1 · {hw['cold_boot_seconds']:.1f}s Boot)</span>
-          <span class="pill purple">8x H100 Compute: Lambda Labs · L36_widen8 Idea: Repne Scasb</span>
+          <span class="pill purple">8x H100 Compute: Lambda Inc. · L36_widen8 Idea: Repne Scasb</span>
         </div>
         <svg viewBox="0 0 1200 388" style="width:100%;height:388px;" xmlns="http://www.w3.org/2000/svg">
           <defs>
@@ -358,7 +358,7 @@ def render_architecture(bench: dict) -> None:
       </div>
 
       <div class="footer">
-        <span>LocalSpark v4 by Brandon M. Music / Local Inference Lab · 8x H100 compute donated by Lambda Labs · Right-widening idea: Repne Scasb on Discord</span>
+        <span>LocalSpark v4 by Brandon M. Music / Local Inference Lab · 8x H100 compute donated by Lambda Inc. · Right-widening idea: Repne Scasb on Discord</span>
         <span>Built on DeepSeek-V4.1-Flash-1214 (MIT), NVIDIA Hyperflare v0.7.7 (Apache-2.0), NVLabs SoloSpec (MIT), b12x / FlashInfer (Apache-2.0)</span>
       </div>
     </div></body></html>"""
@@ -514,7 +514,7 @@ def render_throughput_scaling(bench: dict) -> None:
 
       <div class="footer">
         <span>*0K C=8 on v4 triggered ignore_eos repetition guard on 1 of 8 streams (excluded from 19 valid decode cells)</span>
-        <span>0K C=1 AL: 2.540 (v4) vs 2.428 (v3.1) vs 2.282 (Native) · Compute: Lambda Labs 8x H100</span>
+        <span>0K C=1 AL: 2.540 (v4) vs 2.428 (v3.1) vs 2.282 (Native) · Compute: Lambda Inc. 8x H100</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "throughput_scaling.png", 1280, 780)
@@ -682,7 +682,7 @@ def render_long_context_scaling(bench: dict) -> None:
 
       <div class="footer">
         <span>All 10 128K &amp; 256K cells: 0 errors, 0 loops · 128K prefill: 62,868 tok/s client / 63,442 tok/s GPU (TTFT 2.085s) · 22,112,512 pooled KV tokens</span>
-        <span>Right-widening idea credited to Repne Scasb on Discord · 8x H100 compute donated by Lambda Labs</span>
+        <span>Right-widening idea credited to Repne Scasb on Discord · 8x H100 compute donated by Lambda Inc.</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "long_context_scaling.png", 1280, 780)
@@ -1050,9 +1050,9 @@ def render_training_dynamics(bench: dict) -> None:
       <div class="header">
         <div class="title-block">
           <h1>LocalSpark v4 H100 Ablation Ladder, Placement Lab &amp; LiteTree Recalibration</h1>
-          <div class="sub">8x NVIDIA H100 80GB SXM5 compute donated by Lambda Labs · Exact T=1.0 full-129,280-vocab Leviathan evaluation (NVFP4 KV parity)</div>
+          <div class="sub">8x NVIDIA H100 80GB SXM5 compute donated by Lambda Inc. · Exact T=1.0 full-129,280-vocab Leviathan evaluation (NVFP4 KV parity)</div>
         </div>
-        <div class="badge purple">Compute Donated by Lambda Labs · 8x H100</div>
+        <div class="badge purple">Compute Donated by Lambda Inc. · 8x H100</div>
       </div>
 
       <div class="kpi-strip">
@@ -1116,7 +1116,7 @@ def render_training_dynamics(bench: dict) -> None:
 
       <div class="footer">
         <span>Disjoint v4 corpus: 10,192 train, 384 val, 0 overlap · Val AL: short 3.48→3.55 (+0.070), long 4.97→5.57 (+0.600)</span>
-        <span>6 mtp.&#123;1,2&#125; shared-FFN weights (1x32 MXFP8, 0.00554 fwd err) + 7 mtp.1.global_kv_tap tensors · Lambda Labs 8x H100</span>
+        <span>6 mtp.&#123;1,2&#125; shared-FFN weights (1x32 MXFP8, 0.00554 fwd err) + 7 mtp.1.global_kv_tap tensors · Lambda Inc. 8x H100</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "training_dynamics.png", 1280, 760)
@@ -1231,7 +1231,7 @@ def render_production_qualification(bench: dict) -> None:
 
       <div class="footer">
         <span>Target backbone weights are 100% frozen in v3.1 and v4; Flare runs exact vocab-parallel rejection sampling at T=1.0</span>
-        <span>Signed &amp; anonymously verified on HF (gb202 0577c56a, 196 companions) · Lambda Labs 8x H100</span>
+        <span>Signed &amp; anonymously verified on HF (gb202 0577c56a, 196 companions) · Lambda Inc. 8x H100</span>
       </div>
     </div></body></html>"""
     render_html_to_png(html, ASSETS / "production_qualification.png", 1280, 730)

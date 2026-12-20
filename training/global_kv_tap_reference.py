@@ -32,24 +32,27 @@ Run the built-in CPU self-test:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Literal, Mapping
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Literal
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 __all__ = [
+    "GLOBAL_KV_TAP_PRESETS",
+    "DonorKVAdapter",
+    "DualContextDistillationConfig",
+    "DualContextDistillationStep",
+    "DualContextMetrics",
+    "GlobalKVTapBridge",
     "GlobalKVTapConfig",
     "RMSNorm",
-    "precompute_yarn_freqs_cis",
     "apply_rotary_emb_tail",
+    "list_global_kv_tap_presets",
+    "precompute_yarn_freqs_cis",
     "select_committed_global_kv",
-    "GlobalKVTapBridge",
-    "DualContextDistillationConfig",
-    "DualContextMetrics",
-    "DualContextDistillationStep",
 ]
 
 
@@ -116,12 +119,11 @@ class GlobalKVTapConfig:
             raise ValueError(
                 f"compressed_latent mode requires value_head_dim == head_dim ({self.head_dim}), got {v_dim}"
             )
-        if self.kv_mode == "gqa":
-            if self.num_kv_heads < 1 or self.num_heads % self.num_kv_heads != 0:
-                raise ValueError(
-                    f"gqa mode requires num_kv_heads >= 1 dividing num_heads ({self.num_heads}), "
-                    f"got num_kv_heads={self.num_kv_heads}"
-                )
+        if self.kv_mode == "gqa" and (self.num_kv_heads < 1 or self.num_heads % self.num_kv_heads != 0):
+            raise ValueError(
+                f"gqa mode requires num_kv_heads >= 1 dividing num_heads ({self.num_heads}), "
+                f"got num_kv_heads={self.num_kv_heads}"
+            )
         if self.rope_head_dim < 0 or self.rope_head_dim % 2 != 0:
             raise ValueError(f"rope_head_dim must be a non-negative even integer, got {self.rope_head_dim}")
         if self.rope_head_dim > self.head_dim:
@@ -157,6 +159,123 @@ class GlobalKVTapConfig:
         rq = self.q_rank
         ro = self.o_rank
         return d + (rq * d) + rq + (h * dk * rq) + h + (ro * h * dv) + (d * ro)
+
+    @classmethod
+    def from_preset(cls, name: str, **overrides: Any) -> GlobalKVTapConfig:
+        """Return a validated copy of a donor architecture with optional overrides."""
+        try:
+            preset = GLOBAL_KV_TAP_PRESETS[name]
+        except KeyError:
+            available = ", ".join(list_global_kv_tap_presets())
+            raise KeyError(f"Unknown GlobalKVTap preset {name!r}. Available: {available}") from None
+        return replace(preset, **overrides)
+
+    def memory_footprint_bytes(self, dtype: torch.dtype = torch.bfloat16) -> int:
+        """Per-rank parameter storage, excluding buffers and keeping the sink in FP32."""
+        return (self.parameter_count() - self.num_heads) * dtype.itemsize + 4 * self.num_heads
+
+
+GLOBAL_KV_TAP_PRESETS: dict[str, GlobalKVTapConfig] = {
+    "deepseek_v41_mla": GlobalKVTapConfig(
+        hidden_dim=5120, value_head_dim=512, apply_inverse_rope_to_output=True, original_seq_len=65536,
+    ),
+    "deepseek_v3_decoupled_mla": GlobalKVTapConfig(
+        hidden_dim=7168, kv_mode="gqa", head_dim=576, value_head_dim=512,
+        apply_inverse_rope_to_output=False, rope_theta=10000.0, original_seq_len=4096,
+        rope_factor=40.0, donor_kv_layer=32, donor_index_layer=-1,
+    ),
+    "mistral5_nano_95b_mqa": GlobalKVTapConfig(
+        hidden_dim=3072, kv_mode="gqa", head_dim=256, value_head_dim=256, rope_head_dim=256,
+        apply_inverse_rope_to_output=False, rope_theta=1000000.0, donor_kv_layer=20, donor_index_layer=-1,
+    ),
+    "mistral5_flash_422b_mqa": GlobalKVTapConfig(
+        hidden_dim=5632, kv_mode="gqa", head_dim=256, value_head_dim=256, rope_head_dim=256,
+        apply_inverse_rope_to_output=False, rope_theta=1000000.0, donor_kv_layer=28, donor_index_layer=-1,
+    ),
+    "qwen3_gqa": GlobalKVTapConfig(
+        hidden_dim=8192, kv_mode="gqa", head_dim=128, value_head_dim=128, num_kv_heads=8, rope_head_dim=128,
+        apply_inverse_rope_to_output=False, rope_theta=1000000.0, donor_kv_layer=40, donor_index_layer=-1,
+    ),
+    "llama3_gqa": GlobalKVTapConfig(
+        hidden_dim=8192, kv_mode="gqa", head_dim=128, value_head_dim=128, num_kv_heads=8, rope_head_dim=128,
+        apply_inverse_rope_to_output=False, rope_theta=500000.0, donor_kv_layer=40, donor_index_layer=-1,
+    ),
+    "hybrid_swa_nope_global": GlobalKVTapConfig(
+        hidden_dim=4096, q_rank=192, o_rank=192, kv_mode="gqa", head_dim=128, value_head_dim=128,
+        num_kv_heads=4, rope_head_dim=0, apply_inverse_rope_to_output=False, rope_theta=10000.0,
+        donor_kv_layer=24, donor_index_layer=-1,
+    ),
+}
+
+
+def list_global_kv_tap_presets() -> tuple[str, ...]:
+    return tuple(GLOBAL_KV_TAP_PRESETS)
+
+
+class DonorKVAdapter:
+    """Normalize frozen donor caches. Treat returned views as read-only: they share storage."""
+
+    def __init__(self, config: GlobalKVTapConfig) -> None:
+        self.config = config
+
+    def adapt(
+        self,
+        raw_kv: Tensor | tuple[Tensor, Tensor],
+        *,
+        layout: Literal["auto", "bnhd", "bhnd", "compressed_latent", "decoupled_mla"] = "auto",
+    ) -> tuple[Tensor, Tensor | None]:
+        """Return bridge-ready keys and values; only decoupled MLA keys require a copy."""
+        cfg = self.config
+        dk, dv, heads = cfg.head_dim, cfg.resolved_value_head_dim, cfg.num_kv_heads
+        if cfg.kv_mode == "compressed_latent":
+            if layout not in ("auto", "compressed_latent") or not isinstance(raw_kv, Tensor):
+                raise ValueError("compressed_latent requires a single tensor and auto or compressed_latent layout")
+            if raw_kv.ndim != 3 or raw_kv.size(-1) != dk:
+                raise ValueError(f"compressed_latent expects [B, N, {dk}], got {tuple(raw_kv.shape)}")
+            return raw_kv.detach(), None
+
+        if not isinstance(raw_kv, tuple) or len(raw_kv) != 2 or not all(isinstance(t, Tensor) for t in raw_kv):
+            raise ValueError("gqa requires a pair of tensors (k, v) or (c_kv, k_rope)")
+        k, v = raw_kv[0].detach(), raw_kv[1].detach()
+        shapes = (tuple(k.shape), tuple(v.shape))
+        if layout == "decoupled_mla" or (layout == "auto" and k.ndim == 3):
+            dr = cfg.rope_head_dim
+            if heads != 1 or dv + dr != dk:
+                raise ValueError("decoupled_mla requires one KV head and head_dim = value_head_dim + rope_head_dim")
+            if k.ndim != 3 or v.ndim != 3 or k.shape[:2] != v.shape[:2] or k.size(-1) != dv or v.size(-1) != dr:
+                raise ValueError(f"decoupled_mla expects [B, N, {dv}] and [B, N, {dr}], got {shapes}")
+            return torch.cat((k, v), dim=-1).unsqueeze(2), k.unsqueeze(2)
+
+        if layout not in ("auto", "bnhd", "bhnd"):
+            raise ValueError(f"Unsupported gqa layout: {layout!r}")
+        if k.ndim != 4 or v.ndim != 4 or k.shape[:3] != v.shape[:3] or k.size(-1) != dk or v.size(-1) != dv:
+            raise ValueError(f"{layout} expects matching rank-4 KV with final dimensions {dk}, {dv}, got {shapes}")
+        if layout == "auto":
+            if k.size(1) == k.size(2) == heads and heads > 1:
+                raise ValueError("Ambiguous sequence and head axes; specify layout='bnhd' or 'bhnd'")
+            layout = "bnhd" if k.size(2) == heads else "bhnd"
+        if k.size(2 if layout == "bnhd" else 1) != heads:
+            raise ValueError(f"{layout} expects {heads} KV heads, got {shapes}")
+        if layout == "bhnd":
+            return k.transpose(1, 2), v.transpose(1, 2)
+        return k, v
+
+    def describe(self) -> dict[str, Any]:
+        """Resolve optional dimensions and report replicated parameter storage per TP rank."""
+        cfg = self.config
+        bf16 = cfg.memory_footprint_bytes()
+        fp32 = cfg.memory_footprint_bytes(torch.float32)
+        return {
+            **asdict(cfg),
+            "value_head_dim": cfg.resolved_value_head_dim,
+            "apply_inverse_rope_to_output": cfg.resolved_inverse_rope,
+            "parameter_count": cfg.parameter_count(),
+            "bf16_bytes": bf16,
+            "fp32_bytes": fp32,
+            "bf16_mib": bf16 / 2**20,
+            "fp32_mib": fp32 / 2**20,
+            "tp_strategy": "replicated",
+        }
 
 
 class RMSNorm(nn.Module):
@@ -547,6 +666,10 @@ class GlobalKVTapBridge(nn.Module):
         o_low = F.linear(attended.flatten(2), self.o_down.weight.to(work_dtype))
         delta = F.linear(o_low, self.o_up.weight.to(work_dtype))
         return torch.where(live_q.unsqueeze(-1), delta, torch.zeros_like(delta))
+
+    def export_metadata(self, preset_name: str | None = None) -> dict[str, Any]:
+        """Export JSON-ready metadata for the actual configuration, including any overrides."""
+        return {"preset_name": preset_name, **DonorKVAdapter(self.config).describe()}
 
     def export_flat_state_dict(self, prefix: str = "mtp.2.global_kv_tap") -> dict[str, Tensor]:
         """Export the canonical 7-tensor flat state dict (CPU FP32)."""

@@ -1,93 +1,40 @@
-# LocalSpark on Hyperflare v0.7.7: Beating Native DSpark Across 0K to 256K Context Without Changing a Single Base Weight
+# Announcing LocalSpark for Hyperflare v0.7.7: Beating Native DSpark Across 0K to 256K Context—Zero Base-Weight Changes, Zero Extra KV VRAM, and Open Recipe for Any Global-KV Model
 
-**A deep dive into zero-VRAM global KV cross-attention, dual-context distillation on Lambda Labs 8x H100s, SM120 microsecond latency engineering, and a full 25-cell apples-to-apples head-to-head on 4x RTX PRO 6000 Blackwell.**
+**Signed, anonymously verified, and live on Hugging Face and GitHub: how a zero-VRAM read-only GlobalKVTap bridge, dual-context distillation on Lambda Labs 8x H100s, and SM120 microsecond latency engineering beat Native DSpark across 0K to 256K context while clearing 90/90 reasoning, 240/240 agentic tool-calling, 82.59% BFCL v4 at C=60 (7/7 categories), and 8/8 concurrent vision.**
 
 *Huge thank you to **Lambda Labs** (`@LambdaAPI`) for generously donating the 8x NVIDIA H100 80GB SXM5 compute that powered all online distillation, MTP + GlobalKVTap training, and LiteTree optimization for this release.*
 
 ---
 
-## The Goal: Beat Native DSpark on the Exact Same Engine, Losslessly
+## Why We Built LocalSpark
 
-DeepSeek-V4.1-Flash-1214 ships with a remarkably strong built-in speculative decoder (Native DSpark). When served on **Hyperflare (Flare) v0.7.7** across four NVIDIA RTX PRO 6000 Blackwell GPUs (SM120, TP4 over PCIe `RO=1`), Native DSpark already pushes ~439 tok/s at single-stream `C=1`, ~3,529 tok/s at `C=64`, and ~63K tok/s cold prefill.
+DeepSeek-V4.1-Flash-1214 already ships with one of the strongest built-in speculative decoders in open weights (Native DSpark). Served on **Hyperflare (Flare) v0.7.7** across four NVIDIA RTX PRO 6000 Blackwell GPUs (SM120, TP4 over PCIe `RO=1`), Native DSpark pushes ~439 tok/s at single-stream `C=1`, ~3,529 tok/s at `C=64`, and ~63K tok/s cold prefill.
 
-The challenge we set for **LocalSpark** was straightforward and unforgiving:
+Yet Native DSpark's `mtp.2` draft layer has a structural blind spot shared by nearly every modern Multi-Token Prediction (MTP) head: it only receives target hidden states from layers 37 through 39 at the active step plus a short local draft window. It cannot read the target model's long-range global KV cache. When a session stretches to 32K, 128K, or 256K tokens—a large repository, legal document, or multi-turn agent trace—the draft head guesses blind to distant context.
 
-1. **Zero changes to the 40-layer target model, vision tower, or Engram tables.** Exact multi-rank vocabulary-parallel rejection sampling guarantees the output distribution at default `temperature=1.0`, `top_p=1.0` is mathematically identical to DeepSeek-V4.1-Flash-1214.
-2. **Zero extra KV cache VRAM and zero extra TP4 PCIe AllReduce traffic.** Every microsecond on PCIe TP4 matters; we still pool **22,174,208 KV cache tokens** across 4x 96 GiB GPUs (`75.27 GiB/GPU` loaded, `58.5s` NVMe boot).
-3. **100% apples-to-apples comparison on identical Hyperflare v0.7.7.** Both LocalSpark and Native DSpark exported, autotuned, captured, and benchmarked on the exact same software stack, exact same hardware, exact same `T=1.0` default sampling, and exact same `--mtp-adaptive-verification` (`alpha=1.0`) serving flags.
+With **LocalSpark**, we set four strict constraints:
 
-Across **25 decode and held-out cells** (`0K`, `32K`, `128K`, `256K`, `eval_60`, and `eval_210`) plus **4 cold prefill lengths (`8K` to `128K`)**, LocalSpark wins:
-
-- **16 / 25** decode and held-out throughput cells (with 4 of the remaining cells within `0.17%–0.54%`)
-- **17 / 25** cells in Acceptance Length (`AL`)
-- **18 / 25** cells in width-independent Depth-1 Survival (`S_vr(1)`)
-- **5 / 5** real-world held-out suites in Raw Draft Acceptance Rate (`+0.8 pp` to `+7.8 pp`)
-- **4 / 5** cells at ultra-long **256K context** (`C=4`, `C=8`, `C=16`, and `C=32`, up to `2,404.3 tok/s`)
-- **3 / 4** cold prefill lengths (`32K`, `64K`, and `128K`, hitting `63,125 tok/s` / `2.076s` TTFT at `128K`)
+1. **Zero target weight changes.** All 40 target transformer layers, Sparse-MLA weights, routed and shared MoE experts, vision tower, and Engram embedding tables remain 100% frozen. Exact multi-rank vocabulary-parallel rejection sampling guarantees the emitted token distribution at default `temperature=1.0`, `top_p=1.0` is mathematically identical to DeepSeek-V4.1-Flash-1214.
+2. **Zero extra KV cache VRAM and zero extra TP4 PCIe AllReduce.** The signed package still loads in `58.5s` at `75.27 GiB/GPU`, pooling **22,174,208 KV cache tokens** across four 96 GiB Blackwell cards with `1,048,576` tokens per request.
+3. **100% apples-to-apples comparison on identical Hyperflare v0.7.7.** Both LocalSpark and Native DSpark were exported, autotuned, captured, and benchmarked on the exact same software stack, hardware, `T=1.0` default sampling, and default `--mtp-adaptive-verification` (`alpha=1.0`).
+4. **Open architecture and generalizable recipe.** Anyone building MTP or draft heads for another Sparse-MLA, GQA/MQA, or hybrid local/global-attention model can drop our reference GlobalKVTap bridge and dual-context distillation recipe straight into their stack.
 
 *(Attach Chart 1: `assets/localspark_architecture.png`)*
 
 ---
 
-## Why Stock MTP Heads Hit a Wall—and How GlobalKVTap Breaks Through
+## The Headline Numbers: 16/25 Cells Faster, 17/25 Higher AL, 4/5 Wins at 256K, 5/5 Held-Out Acceptance Rate
 
-Native DSpark's `mtp.2` draft layer only sees target hidden states from layers 37–39 at the active step plus a short local draft window. When a model is 32K, 128K, or 256K tokens deep into a repository, technical document, or multi-turn coding session, the draft head is effectively blind to long-range context.
+Across **25 decode and held-out cells** (`0K`, `32K`, `128K`, `256K`, `eval_60`, `eval_210`) plus **4 cold prefill lengths (`8K` to `128K`)** on identical Hyperflare v0.7.7 (`T=1.0`, `alpha=1.0`, 0 loops, 0 errors), LocalSpark beats Native DSpark on:
 
-**LocalSpark's GlobalKVTap** fixes this without allocating a single extra byte of KV cache or adding a single PCIe collective:
+- **16 / 25** decode and held-out throughput cells (with four of the remaining cells within `0.17%–0.54%`)
+- **17 / 25** cells in Acceptance Length (`AL`)
+- **18 / 25** cells in width-independent Depth-1 Survival (`S_vr(1)`)
+- **5 / 5** real-world multi-domain held-out suites in Raw Draft Acceptance Rate (`+0.8 pp` to `+7.8 pp`)
+- **4 / 5** cells at ultra-long **256K context** (`C=4`, `C=8`, `C=16`, `C=32`, reaching `2,404.3 tok/s`)
+- **3 / 4** cold prefill lengths (`32K`, `64K`, `128K`, reaching `63,125 tok/s` / `2.076s` TTFT at `128K`)
 
-- Inside `mtp.2`, a lightweight **16-head, `rank=256` read-only cross-attention bridge** attends directly into **target layer 20's frozen compressed global KV cache** (`head_dim=512`, `qk_rope_head_dim=64`, YaRN `compress_rope_theta=160000`).
-- Instead of computing a new sparse index, GlobalKVTap reuses **target layer 36's already-computed top-512 sparse DSA indices** in-place.
-- Its output projection `o_up` is zero-initialized for exact 0-ULP parity with Native DSpark at step 0, and converges smoothly to Frobenius norm `1.4176` (`attn_sink_mean = 0.5013`) during online distillation.
-- Paired with an **8-node, depth-7 Markov-fused LiteTree head** (`8.23M` parameters, 17 tensors, trained with 14-epoch SWA + EMA `0.995`), LocalSpark blends GlobalKVTap's long-range awareness with Markov-coupled tree proposals.
-
----
-
-## Training on Donated Lambda Labs 8x H100 SXM5 Compute
-
-None of the dual-context scaling in this release would have been possible without **Lambda Labs** donating an **8x NVIDIA H100 80GB SXM5** node.
-
-Rather than training solely on short prompts (which starves GlobalKVTap) or solely on long prompts (which sacrifices short-context acceptance), we trained with a **dual short- and long-context cached FP8 online distillation pipeline** over rollouts generated directly by frozen DeepSeek-V4.1-Flash-1214 across NVIDIA Nemotron Post-Training v2 (`math`, `code`, `chat`, `stem`) and Nemotron-Cascade-2 (`SFT`, `RL`):
-
-- **Stage 1 MTP + GlobalKVTap Distillation (`1,500` steps, `768,000` training units, `10.4` min cached wall time, `17.04 GiB/GPU` peak):**
-  - Short-context `T=1.0` validation AL: **`3.2328 -> 3.4362`** (`+0.2035` tokens/step)
-  - Long-context validation AL: **`5.0211 -> 5.2959`** (`+0.2748` tokens/step)
-  - Dual validation score: **`4.1269 -> 4.3661`** (`+0.2392` tokens/step)
-  - Validation loss: **`1.2273 -> 1.0407`** (`-15.2%`)
-- **MTP FP8 Merge:** 13 MTP modules merged to FP8 `32x32` + BF16 heads + 7 GlobalKVTap tensors (`mean_rel_fwd_err = 0.00865`).
-- **8-Node Depth-7 LiteTree Training (`63,381` train steps, `4,702` val steps, `6,063` held-out test steps):**
-  - Held-out validation AL: **`3.2237 -> 3.2948`** (`+0.0710`, SWA best epoch 10, KL `0.9734 -> 0.6969`)
-  - Held-out test AL (`n=6,063`): **`3.2395 -> 3.3066`** (`+0.0671`, SE `0.0244`)
-
-*(Attach Chart 6: `assets/training_dynamics.png`)*
-
----
-
-## The Hidden Battle: Eliminating Every Microsecond of SM120 Speculative Overhead
-
-Higher acceptance length means nothing if your draft head costs `400 us` more per graph than the baseline. During our initial integration, we ran a systematic GPU-level forensic audit on an RTX PRO 6000 Blackwell and hunted down every microsecond separating LocalSpark from Native DSpark:
-
-1. **The Mixed-SKU `b12x` Cache-Poisoning Bug (`-432 us/graph` on `B=1` tree):** On heterogeneous 300 W Max-Q + 450 W Workstation GPUs, a noisy rank-2 autotune win persisted a `split_k=4` GEMV configuration last-writer-wins across ranks, silently injecting `40x Memset` + `40x _rotate_grouped` kernels into every captured `B=1` tree graph. Fixing `b12x` with TP-consensus tuning persistence, non-leader overwrite blocking, and a small-`M` `split_k > 1` graph-capture penalty eliminated the entire regression cleanly.
-2. **2-Kernel, 1-AllGather Vocabulary-Parallel Tree Verifier (`-4.9 us` at `B=1`, `-180.3 us` at `B=64`, `9.5e-7` parity):** Collapsed multi-pass vocabulary-parallel verification into two kernels and a single AllGather.
-3. **Expanded Fused GlobalKVTap (`M <= 64`) (`-25.1 us` at `B=8`):** Extended the fused tap path from `M <= 16` up to `M <= 64`, paired with batched 6-layer tree KV commit and fused hidden/Engram commit.
-4. **Micro-Kernel Fusions (`-25.5 us` combined at `B=1`, bit-exact):** `DualBf16TCGemv` shared-A split-K (`-9.8 us`), fused LiteTree prologue + unpack/confidence epilogue (`-9.5 us`), and `TILE=128` full-row Markov shortlist (`-6.2 us`, `0.000e+00` max error), plus `73` SM120 same-stream decode Triton PDL graphs.
-5. **Helios Execution-Occupancy Cost Guarding (`hyperflare-inference` `c8566a6c`):** Stopped under-filled larger buckets from backward-clamping and hijacking single-stream decode, cutting `b4_w8` leakage on `eval_60 C=1` from `1,076` rounds down to `4` rounds.
-
-The live end-to-end Hyperflare v0.7.7 result? **Microsecond parity—and outright latency wins on larger graphs:**
-
-- `b1_w8` (`32K C=1`): `5.254 ms` vs `5.235 ms` (**`+19 us`**, just `0.36%` total overhead including GlobalKVTap!)
-- `b1_w8` (`eval_60 C=1 cold`): **`5.622 ms`** vs `5.644 ms` (**`-21 us` faster** than Native DSpark!)
-- `b4_w8` (`0K C=4`): `9.315 ms` vs `9.306 ms` (**`+9 us`**, `0.10%` parity!)
-- `b16_w8` (`eval_210 C=16`): **`22.511 ms`** vs `22.534 ms` (**`-23 us` faster**!)
-- `b64_w8` (`eval_60 C=60`): **`41.754 ms`** vs `42.415 ms` (**`-661 us` faster**!)
-- `256K C=32` average graph: **`24.433 ms`** vs `26.733 ms` (**`-2.30 ms` faster**!)
-
-*(Attach Chart 5: `assets/latency_engineering.png`)*
-
----
-
-## Full Apples-to-Apples Results on Hyperflare v0.7.7 (`T=1.0`, `alpha=1.0`)
-
-### 0K & 32K Sustained Decode (`llm-inference-bench v0.9.2`)
+### Sustained Decode Scaling (`0K` & `32K`, `llm-inference-bench v0.9.2`, `T=1.0`)
 
 *(Attach Chart 2: `assets/throughput_scaling.png`)*
 
@@ -102,41 +49,94 @@ The live end-to-end Hyperflare v0.7.7 result? **Microsecond parity—and outrigh
 - **32K `C=16`:** `1,848.8` vs `1,853.4 tok/s` (`-0.25%`, LocalSpark higher `S_vr(1) 63.9%` vs `60.4%`)
 - **32K `C=64`:** `3,460.9` vs `3,466.7 tok/s` (`-0.17%`, LocalSpark higher `AL 2.165` vs `2.148` and `AR 75.7%` vs `75.1%`)
 
-### 128K & 256K Ultra-Long-Context Decode + Cold Prefill (`8K–128K`)
+### Ultra-Long Context (`128K` & `256K`) + Cold Prefill (`8K–128K`)
 
 *(Attach Chart 3: `assets/long_context_scaling.png`)*
 
-At ultra-long context (`128K` and `256K`), GlobalKVTap pays off where stock MTP heads struggle most, sweeping **4 out of 5 concurrencies at `256K`**:
+At ultra-long context (`128K` and `256K`), GlobalKVTap pays off where stock MTP heads lose visibility, sweeping **4 out of 5 concurrencies at `256K`** while executing faster per-graph GPU steps than Native DSpark:
 
 - **128K:** `C=1` `437.9` vs `439.5` (`-0.35%`, LocalSpark higher `AL 2.379` vs `2.350`), `C=4` `947.4` vs `959.6`, **`C=8` `1,333.1` vs `1,299.0` (`+34.1` / `+2.63%`)**, **`C=16` `1,831.6` vs `1,828.8` (`+0.15%`, `-1.10 ms/graph`)**, `C=32` `2,435.0` vs `2,460.0` (LocalSpark higher `AL 2.202` vs `2.172`).
-- **256K:** `C=1` `431.0` vs `440.3` (reaches `450.0 tok/s` under `alpha=0.55` probe!), **`C=4` `935.4` vs `928.0` (`+0.80%`)**, **`C=8` `1,304.3` vs `1,287.3` (`+16.9` / `+1.32%`)**, **`C=16` `1,795.8` vs `1,776.8` (`+19.0` / `+1.07%`)**, **`C=32` `2,404.3` vs `2,389.6` (`+14.8` / `+0.62%`, `-2.30 ms/graph`)**.
+- **256K:** `C=1` `431.0` vs `440.3` (hits `450.0 tok/s` under `alpha=0.55` probe!), **`C=4` `935.4` vs `928.0` (`+0.80%`)**, **`C=8` `1,304.3` vs `1,287.3` (`+16.9` / `+1.32%`)**, **`C=16` `1,795.8` vs `1,776.8` (`+19.0` / `+1.07%`)**, **`C=32` `2,404.3` vs `2,389.6` (`+14.8` / `+0.62%`, `-2.30 ms/graph` faster!)**.
 - **Cold Prefill (`8K` to `128K`):** `47,324` vs `47,428` (`8K`, `0.173s` TTFT), **`60,937`** vs `60,823` (`32K`), **`62,760`** vs `62,569` (`64K`), **`63,125`** vs `63,104 tok/s` (`128K`, `2.076s` TTFT, `63,720 tok/s` GPU prefill).
 
-### Real-World Held-Out Suites (`eval_60` & `eval_210` across 6 Domains)
+### Real-World Multi-Domain Held-Out Suites (`eval_60` & `eval_210`)
 
 *(Attach Chart 4: `assets/heldout_eval_comparison.png`)*
 
-Across stratified real-world prompts covering math, code, chat, STEM, Cascade-2 SFT, and Cascade-2 RL (`T=1.0`, 0 errors, 0 loops), LocalSpark wins **5/5 in raw draft acceptance rate**, **5/5 in depth-1 survival**, and **4/5 in throughput**:
+Across six stratified domains (math, code, chat, STEM, Cascade-2 SFT, Cascade-2 RL, `T=1.0`, 0 loops, 0 errors), LocalSpark sweeps **5/5 in raw draft acceptance rate**, **5/5 in depth-1 survival**, and **4/5 in throughput**:
 
 - **`eval_60 C=1` Cold:** **`475.7`** vs `474.6 tok/s` (`AR 58.8%` vs `51.5%`, `+7.3 pp`, `S_vr(1) 77.9%` vs `74.7%`)
 - **`eval_60 C=1` Warm:** `484.2` vs `501.2 tok/s` (`AR 59.4%` vs `51.6%`, `+7.8 pp`, `S_vr(1) 77.8%` vs `74.3%`)
-- **`eval_60 C=60`:** **`2,318.4`** vs `2,261.7 tok/s` (**`+56.7 tok/s` / `+2.51%`**, `AR 70.1%` vs `69.0%`)
-- **`eval_210 C=16`:** **`1,555.2`** vs `1,531.7 tok/s` (**`+23.5 tok/s` / `+1.53%`**, `AR 71.0%` vs `69.3%`)
-- **`eval_210 C=60`:** **`2,691.7`** vs `2,673.6 tok/s` (**`+18.1 tok/s` / `+0.68%`**, `AR 70.8%` vs `70.0%`)
+- **`eval_60 C=60`:** **`2,318.4`** vs `2,261.7 tok/s` (**`+56.7` / `+2.51%`**, `AR 70.1%` vs `69.0%`)
+- **`eval_210 C=16`:** **`1,555.2`** vs `1,531.7 tok/s` (**`+23.5` / `+1.53%`**, `AR 71.0%` vs `69.3%`)
+- **`eval_210 C=60`:** **`2,691.7`** vs `2,673.6 tok/s` (**`+18.1` / `+0.68%`**, `AR 70.8%` vs `70.0%`)
 
-We also tested Helios v0.7.7's per-batch `alpha` schedule (`1:0.55,8:1.0,16:1.15,64:1.0`) without re-exporting: on real-world held-out prompts it pushed `eval_60 C=1` AL from `2.78` to **`3.065`** (`481.1` cold / `487.4` warm), lifted `eval_60 C=60` to **`2,332.1 tok/s` (`+70.4` / `+3.11%`)**, and lifted `eval_210 C=60` to **`2,698.9 tok/s` (`+25.3`)**, though it routed synthetic `0K/32K` `C=1` prompts into heavier `b1_w6` trees (`11/25` wins overall vs `16/25` for default `alpha=1.0`). Shipping default `alpha=1.0` means anyone on stock Hyperflare v0.7.7 gets the balanced `16/25` winner out of the box with zero custom flags.
+We also evaluated Helios v0.7.7's per-batch `alpha` schedule (`1:0.55,8:1.0,16:1.15,64:1.0`) without re-exporting: on held-out real-world prompts it pushed `eval_60 C=1` AL from `2.78` to **`3.065`** (`481.1` cold / `487.4` warm), lifted `eval_60 C=60` to **`2,332.1 tok/s` (`+70.4` / `+3.11%`)**, and lifted `eval_210 C=60` to **`2,698.9 tok/s` (`+25.3`)**, while trading off synthetic `0K/32K C=1` speed (`11/25` vs `16/25` for default `alpha=1.0`). Shipping default `alpha=1.0` gives every user the `16/25` balanced winner right out of the box with zero custom flags.
 
 ---
 
-## Try It Today (Signed, Anonymously Verified, Open Source)
+## Verified Live in Production: 90/90 Reasoning, 240/240 Agentic, 82.59% BFCL v4 at C=60 (7/7), and 8/8 Concurrent Vision
 
-- **Signed Flare `gb202` Checkpoint (Hugging Face):** `https://huggingface.co/brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE`
-  - Branch `gb202` commit `2560824a819d728257d1c305cafddc03bb3accbc`, anonymously verified (`verified=True`) against an empty trust store with both Hyperflare v0.7.7 and stock `flare inspect`.
-- **Full Code, Kernels, Training Recipe, Charts & Archived `v1` Results (GitHub):** `https://github.com/brandonmmusic-max/LocalSpark`
+Because speculative decoding is only useful if it is rock-solid under real agentic, reasoning, and multimodal concurrency, we deployed the exact signed Hugging Face `gb202` package live to production on 4x RTX PRO 6000 Blackwell and ran the full qualification battery at default `T=1.0`—with **zero server errors, zero inference errors, and zero truncations**:
 
-### Credits
+*(Attach Chart 5: `assets/production_qualification.png`)*
 
-- **Lambda Labs (`@LambdaAPI`)** for generously donating the **8x NVIDIA H100 80GB SXM5** compute that made this training and distillation run possible.
+- **LAVD Long-Context Reasoning (`C=30`, 30 trials):** **`30 / 30 EXACT`** (`9,350` avg tokens, **`132.3 tok/s`** mean per-request generation).
+- **Estonia Reasoning (`C=30`, 30 trials):** **`30 / 30 PASS`** (`0` decoys, **`111.7 tok/s`** mean, `7.4s` total wall).
+- **Hotel Lights Logic (`C=30`, 30 trials):** **`30 / 30 EXACT`** (`7,676` avg tokens, **`100.6 tok/s`** mean per-request generation).
+- **Agentic Multi-Turn & Tool-Call Suite (`C=30`, 8 cases, 240 trials):** **`240 / 240 PASS`** in **`49.9s`** (`30/30` tool calls across chat tool round-trip, Responses API tool round-trip, tool error recovery, free-text custom tool, and parallel tool calls; `30/30` on streamed DeepSeek-V4.1 edge cases).
+- **BFCL v4 7-Category Suite at Full Concurrency (`C=60`, `T=1.0`):** **`82.59%` mean** (`414s` wall, `0` inference errors), beating Stock DeepSeek-V4.1-Flash-1214 (`81.59%`, **`+1.00 pp`**) across **all 7 out of 7 categories**: `simple_python` `92.75%`, `multiple` `92.00%`, `parallel` `90.50%`, `parallel_multiple` `82.50%`, `live_simple` `80.23%`, `multi_turn_base` `71.00%`, `irrelevance` `69.17%`.
+- **Multimodal Vision & OCR (`C=1` & `C=4`):** **`8 / 8 PASS`** on the concurrent `C=4` 8-image batch in **`2.68s`** (`12/13` overall, `0` server errors).
+
+---
+
+## Inside the Engineering: GlobalKVTap, Lambda Labs 8x H100 Distillation & Microsecond SM120 Latency Parity
+
+### 1. GlobalKVTap: Zero-VRAM, Zero-AllReduce Global KV Cross-Attention
+
+Inside `mtp.2`, LocalSpark inserts a 7-tensor (`6,821,136` params, `13.01 MiB` in BF16 + FP32 `attn_sink`), 16-head, `rank=256` read-only cross-attention bridge that reads **target layer 20's frozen compressed global KV cache** indexed directly by **target layer 36's already-computed top-512 sparse DSA indices**. Because it is replicated across TP4 ranks and never writes to KV memory, it adds **zero KV cache VRAM** and **zero TP AllReduce traffic**. Zero-initializing its output projection `o_up` gives exact `0-ULP` parity with Native DSpark at step 0 and smooth convergence to Frobenius norm `1.4176` (`sigmoid(attn_sink)` `0.5013`).
+
+### 2. Dual Short- and Long-Context Distillation on Lambda Labs 8x H100 SXM5
+
+Using **8x NVIDIA H100 80GB SXM5** compute generously donated by **Lambda Labs**, we captured frozen target features, layer-20 global KV slices, and layer-36 sparse indices over online `T=1.0` rollouts generated directly by DeepSeek-V4.1-Flash-1214 across NVIDIA Nemotron Post-Training v2 (`math`, `code`, `chat`, `stem`) and Nemotron-Cascade-2 (`SFT`, `RL`). Training both short (`<=4K`) and long (`16K–64K+`) contexts jointly prevented short-context drift while waking up GlobalKVTap:
+
+- **Stage 1 MTP + GlobalKVTap (`1,500` cached FP8 steps, `768,000` units, `10.4 min` cached wall, `17.04 GiB/GPU` peak):** short-context `T=1.0` validation AL `3.2328 -> 3.4362` (`+0.2035`), long-context validation AL `5.0211 -> 5.2959` (`+0.2748`), dual score `4.1269 -> 4.3661`, val loss `1.2273 -> 1.0407`. Merged 13 MTP modules to FP8 `32x32` + BF16 heads (`mean_rel_fwd_err = 0.00865`).
+- **8-Node Depth-7 Markov-Fused LiteTree (`63,381` train steps, 14-epoch SWA + EMA `0.995`):** held-out validation AL `3.2237 -> 3.2948` (`+0.0710`, KL `0.9734 -> 0.6969`), held-out test AL (`n=6,063`) `3.2395 -> 3.3066` (`+0.0671`).
+
+*(Attach Chart 6: `assets/training_dynamics.png`)*
+
+### 3. Hunting Every Microsecond on SM120 Blackwell
+
+Higher acceptance length only turns into real wall-clock speed when your draft and verify graphs match or beat the baseline in latency. Through GPU-3 microbenchmarking and exported-graph forensics, we eliminated every source of speculative overhead:
+
+- **TP-consensus `b12x` autotune persistence (`-432 us/graph` on `B=1` tree):** Fixed mixed-SKU cache poisoning across 300 W Max-Q and 450 W Workstation GPUs that had silently injected `40x Memset` + `40x _rotate_grouped` per graph.
+- **2-kernel, 1-AllGather vocabulary-parallel tree verifier (`-4.9 us @ B=1`, `-180.3 us @ B=64`, `9.5e-7` parity).**
+- **Expanded fused GlobalKVTap (`M <= 64`, `-25.1 us @ B=8`)** + batched 6-layer tree KV commit + fused hidden/Engram commit.
+- **`DualBf16TCGemv` shared-A split-K (`-9.8 us`), fused LiteTree prologue/unpack (`-9.5 us`), `TILE=128` full-row Markov shortlist (`-6.2 us`, bit-exact `0.000e+00`), and `73` SM120 same-stream decode Triton PDL graphs.**
+- **Helios execution-occupancy cost guard:** Dropped under-filled `b4_w8` hijacking on `eval_60 C=1` from `1,076` rounds to `4` rounds.
+
+Live end-to-end Hyperflare v0.7.7 result: `b1_w8` at `32K C=1` sits within **`+19 us`** (`5.254` vs `5.235 ms`, `0.36%` total overhead with GlobalKVTap), `b4_w8` sits within **`+9 us`**, and LocalSpark is outright **faster per graph** on `eval_60 C=1` (`-21 us`), `eval_210 C=16` (`-23 us`), `eval_60 C=60` (`-661 us`), and `256K C=32` (`-2.30 ms`).
+
+*(Attach Chart 7: `assets/latency_engineering.png`)*
+
+---
+
+## Porting GlobalKVTap to Your Own Model
+
+We also published a complete, model-agnostic engineering specification and runnable PyTorch reference implementation so anyone working on Sparse-MLA, GQA/MQA, or hybrid sliding-window + global-attention models whose MTP head cannot see the global KV cache can build their own GlobalKVTap speculator:
+
+- **Full Generalizable Engineering Guide & Training Recipe:** `https://github.com/brandonmmusic-max/LocalSpark/blob/main/docs/GLOBAL_KV_TAP_RECIPE.md`
+- **Self-Contained Runnable PyTorch Reference (MLA + GQA/MQA + Sparse/Index-Free Fallback + Dual-Context Distillation):** `https://github.com/brandonmmusic-max/LocalSpark/blob/main/training/global_kv_tap_reference.py`
+
+---
+
+## Links & Credits
+
+- **Signed, Anonymously Verified Flare `gb202` Package (Hugging Face):** `https://huggingface.co/brandonmusic/DeepSeek-V4.1-Flash-1214-LocalSpark-FLARE` (`gb202` commit `2560824a819d728257d1c305cafddc03bb3accbc`, verified anonymously with `flare inspect` against an empty trust store)
+- **Full Open-Source Repository, Kernels, Charts, Recipe & Archived `v1` Results (GitHub):** `https://github.com/brandonmmusic-max/LocalSpark`
+
+**Credits:**
+- **Lambda Labs (`@LambdaAPI`)** for generously donating the **8x NVIDIA H100 80GB SXM5** compute that powered all distillation and LiteTree training.
 - **DeepSeek AI** for `DeepSeek-V4.1-Flash-1214` (MIT).
 - **NVIDIA NVLabs** (`SoloSpec`) for the expected-length and LiteTree foundation.
 - **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference`), **Local Inference Lab** (`hyperflare-recipes` & `flashinfer`/`b12x`), **Luke Alonso** (`@lukealonso`), **Martin Vit** (`voipmonitor`), **Jason Cook**, and the **NVIDIA Nemotron** open dataset team.

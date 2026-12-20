@@ -95,6 +95,8 @@ Cold prefill throughput (`llm-inference-bench v0.9.2`, client wall / GPU prefill
 
 ### 4. Lossless Quality, Tool-Calling & Multimodal Production Qualification (`T=1.0`)
 
+![Live Production Qualification on Hyperflare v0.7.7](assets/production_qualification.png)
+
 Verified live against the signed `gb202` package on Hyperflare v0.7.7 (`0` server errors, `0` inference errors, `0` truncations):
 
 | Suite | Concurrency | Result | Notes |

@@ -29,7 +29,7 @@ Built with DeepSeek AI (`DeepSeek-V4.1-Flash-1214`), NVIDIA NVLabs (`SoloSpec`),
 
 All 40 target transformer layers, vision tower weights, and Engram embedding tables of `DeepSeek-V4.1-Flash-1214` remain strictly frozen. LocalSpark replaces only the speculative proposal side with a **GlobalKVTap read-only global KV cross-attention bridge** (16 heads, `rank=256` inside `mtp.2`, attending into target layer 20's frozen compressed global KV cache via layer 36's already-computed top-512 sparse DSA indices with zero extra KV VRAM and zero extra TP4 AllReduce), a **1,500-step dual short- and long-context distilled MTP backbone**, an **8-node depth-7 Markov-fused LiteTree head**, and **SM120 Blackwell latency-parity kernel fusions** (expanded fused GlobalKVTap up to `M<=64`, 2-kernel 1-AllGather vocabulary-parallel tree verifier, `TILE=128` full-row Markov shortlist, `DualBf16TCGemv`, fused LiteTree prologue/epilogue, batched 6-layer tree KV commit, and TP-consensus `b12x` autotuning). Verification runs exact multi-rank vocabulary-parallel rejection sampling in Flare, preserving the exact target output distribution at default `temperature=1.0`, `top_p=1.0`.
 
-The signed `gb202` package supports text and images, up to **64 concurrent requests**, **1,048,576 tokens** per request (`22,174,208` KV cache tokens pooled across 4x 96 GiB cards at `75.27 GiB/GPU` loaded), and serves an OpenAI-compatible API. Full code, training logs, kernel details, and archived December 15, 2026 (`v1`) benchmarks live at [`github.com/brandonmmusic-max/LocalSpark`](https://github.com/brandonmmusic-max/LocalSpark).
+The signed `gb202` package supports text and images, up to **64 concurrent requests**, **1,048,576 tokens** per request (`22,174,208` KV cache tokens pooled across 4x 96 GiB cards at `75.27 GiB/GPU` loaded), and serves an OpenAI-compatible API. Full code, training logs, kernel details, archived December 15, 2026 (`v1`) benchmarks, and a model-agnostic guide for adding `GlobalKVTap` to other transformers whose MTP heads cannot access global KV caches ([`docs/GLOBAL_KV_TAP_RECIPE.md`](https://github.com/brandonmmusic-max/LocalSpark/blob/main/docs/GLOBAL_KV_TAP_RECIPE.md) and [`training/global_kv_tap_reference.py`](https://github.com/brandonmmusic-max/LocalSpark/blob/main/training/global_kv_tap_reference.py)) live at [`github.com/brandonmmusic-max/LocalSpark`](https://github.com/brandonmmusic-max/LocalSpark).
 
 ![LocalSpark Architecture](assets/localspark_architecture.png)
 
@@ -88,6 +88,8 @@ Cold prefill matches full SM120 compute saturation with zero draft overhead, win
 | `eval_210 C=60` (`210/210 ok`) | `2,673.6 tok/s` | **`2,691.7 tok/s`** | **`+18.1` (`+0.68%`)** | **`70.8%`** vs `70.0%` (`+0.8 pp`) | **`70.3%`** vs `69.4%` |
 
 ### 4. Lossless Quality, Tool-Calling & Multimodal Production Qualification (`T=1.0`)
+
+![Live Production Qualification on Hyperflare v0.7.7](assets/production_qualification.png)
 
 Verified live against the signed `gb202` package on Hyperflare v0.7.7 (`0` server errors, `0` inference errors, `0` truncations):
 

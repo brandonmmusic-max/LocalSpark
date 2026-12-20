@@ -1011,6 +1011,116 @@ def render_training_dynamics(train: dict) -> None:
     render_html_to_png(html, ASSETS / "training_dynamics.png", 1280, 720)
 
 
+def render_production_qualification(bench: dict) -> None:
+    pq = bench["production_qualification_v077"]
+    bf = pq["bfcl_v4_c60_t1"]
+    cats = bf["categories"]
+    stock = {
+        "simple_python": 92.00,
+        "multiple": 90.50,
+        "parallel": 89.50,
+        "parallel_multiple": 82.00,
+        "live_simple": 77.91,
+        "multi_turn_base": 70.50,
+        "irrelevance": 68.75,
+    }
+    bfcl_rows = [
+        ("simple_python", cats["simple_python"], stock["simple_python"]),
+        ("multiple", cats["multiple"], stock["multiple"]),
+        ("parallel", cats["parallel"], stock["parallel"]),
+        ("parallel_multiple", cats["parallel_multiple"], stock["parallel_multiple"]),
+        ("live_simple", cats["live_simple"], stock["live_simple"]),
+        ("multi_turn_base", cats["multi_turn_base"], stock["multi_turn_base"]),
+        ("irrelevance", cats["irrelevance"], stock["irrelevance"]),
+        ("7-Category Mean", bf["mean_pct"], bf["stock_1214_mean_pct"]),
+    ]
+    rows = []
+    for idx, (cat, lsv, stv) in enumerate(bfcl_rows):
+        y = 12 + idx * 42
+        is_mean = idx == len(bfcl_rows) - 1
+        if is_mean:
+            rows.append(f'<line x1="6" y1="{y-5}" x2="546" y2="{y-5}" stroke="rgba(148,163,184,0.28)"/>')
+        fw = "800" if is_mean else "600"
+        col = "#f8fafc" if is_mean else "#cbd5e1"
+        rows.append(f'<text x="6" y="{y+18}" fill="{col}" font-size="11.2" font-weight="{fw}" font-family="monospace">{cat}</text>')
+        x0, sc = 152.0, 2.85
+        w_ls, w_st = lsv * sc, stv * sc
+        fill_ls = "url(#pqM)" if is_mean else "url(#pqG)"
+        rows.append(f'<rect x="{x0}" y="{y+2}" width="{w_ls:.1f}" height="13.5" rx="4" fill="{fill_ls}"/>')
+        rows.append(f'<text x="{x0+w_ls+6:.1f}" y="{y+12.5}" fill="#6ee7b7" font-size="10.4" font-weight="800" font-family="monospace">{lsv:.2f}%</text>')
+        rows.append(f'<rect x="{x0}" y="{y+18}" width="{w_st:.1f}" height="10.5" rx="3" fill="url(#pqND)"/>')
+        rows.append(f'<text x="{x0+w_st+6:.1f}" y="{y+26.8}" fill="#fcd34d" font-size="9.6" font-weight="700" font-family="monospace">{stv:.2f}%</text>')
+        d = lsv - stv
+        rows.append(f'<text x="546" y="{y+19}" text-anchor="end" fill="#34d399" font-size="10.8" font-weight="800" font-family="monospace">{d:+.2f}</text>')
+
+    html = f"""<!doctype html><html><head><meta charset="utf-8"><style>{BASE_CSS}
+    body {{ width: 1280px; height: 700px; overflow: hidden; }}
+    .grid2 {{ display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; flex: 1; }}
+    .score-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; margin-top: 6px; }}
+    .scard {{ background: rgba(11,17,32,0.82); border: 1px solid rgba(52,211,153,0.3); border-radius: 11px; padding: 11px 14px; }}
+    .scard.cyan {{ border-color: rgba(56,189,248,0.32); }}
+    .scard .s-top {{ display: flex; justify-content: space-between; align-items: baseline; }}
+    .scard .s-name {{ font-size: 12px; font-weight: 700; color: #e2e8f0; }}
+    .scard .s-conc {{ font-size: 10.4px; font-weight: 700; color: #7dd3fc; font-family: monospace; }}
+    .scard .s-val {{ font-size: 22px; font-weight: 800; color: #34d399; margin: 4px 0 2px; font-family: 'JetBrains Mono', monospace; }}
+    .scard.cyan .s-val {{ color: #38bdf8; }}
+    .scard .s-det {{ font-size: 10.6px; color: #94a3b8; line-height: 1.35; }}
+    .audit-bar {{ margin-top: 10px; background: linear-gradient(90deg, rgba(16,185,129,0.16), rgba(14,165,233,0.16)); border: 1px solid rgba(52,211,153,0.42); border-radius: 10px; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }}
+    .audit-bar .a-left {{ font-size: 11.8px; font-weight: 800; color: #6ee7b7; white-space: nowrap; }}
+    .audit-bar .a-right {{ font-size: 10.8px; color: #e2e8f0; font-family: monospace; white-space: nowrap; }}
+    </style></head><body><div class="canvas">
+      <div class="header">
+        <div class="title-block">
+          <h1>Live Production Qualification on Hyperflare v0.7.7 (Lossless T=1.0)</h1>
+          <div class="sub">Signed gb202 package verified live on 4x RTX PRO 6000 Blackwell · 90/90 Reasoning · 240/240 Agentic · 7/7 BFCL v4 C=60 · Vision C=4</div>
+        </div>
+        <div class="badge green">0 Server Errors · 0 Inference Errors · 0 Truncations</div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <div class="card-title"><span>BFCL v4 7-Category Suite @ C=60 (T=1.0)</span><span class="pill">82.59% vs 81.59% (+1.00 pp · 7/7)</span></div>
+          <svg viewBox="0 0 552 356" style="width:100%;height:356px;">
+            <defs>
+              <linearGradient id="pqG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+              <linearGradient id="pqM" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#a7f3d0"/></linearGradient>
+              <linearGradient id="pqND" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
+            </defs>
+            {"".join(rows)}
+          </svg>
+          <div class="legend">
+            <span><i class="sw" style="background:#34d399;height:9px;"></i>LocalSpark v0.7.7 (C=60, 414s, 0 errors)</span>
+            <span><i class="sw" style="background:#f59e0b;height:9px;"></i>Stock 1214 Baseline (Amber)</span>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
+          <div>
+            <div class="card-title"><span>Reasoning, Agentic &amp; Vision Stress</span><span class="pill cyan">90/90 Reasoning · 240/240 Agentic</span></div>
+            <div class="score-grid">
+              <div class="scard"><div class="s-top"><span class="s-name">LAVD Long-Context</span><span class="s-conc">C=30</span></div><div class="s-val">30 / 30</div><div class="s-det">EXACT · 0 trunc · 9,350 avg tok · 132.3 t/s req</div></div>
+              <div class="scard"><div class="s-top"><span class="s-name">Estonia Reasoning</span><span class="s-conc">C=30</span></div><div class="s-val">30 / 30</div><div class="s-det">PASS · 0 decoys · 728 avg tok · 111.7 t/s (7.4s)</div></div>
+              <div class="scard"><div class="s-top"><span class="s-name">Hotel Lights Logic</span><span class="s-conc">C=30</span></div><div class="s-val">30 / 30</div><div class="s-det">EXACT · 0 trunc · 7,676 avg tok · 100.6 t/s req</div></div>
+              <div class="scard"><div class="s-top"><span class="s-name">Agentic Tool-Call</span><span class="s-conc">C=30</span></div><div class="s-val">240 / 240</div><div class="s-det">30/30 tool calls on all tool cases · 49.9s wall</div></div>
+              <div class="scard cyan"><div class="s-top"><span class="s-name">BFCL v4 Full Batch</span><span class="s-conc">C=60</span></div><div class="s-val">82.59%</div><div class="s-det">Beats Stock on 7/7 categories · 0 errors · 414s</div></div>
+              <div class="scard cyan"><div class="s-top"><span class="s-name">Multimodal Vision</span><span class="s-conc">C=1 &amp; C=4</span></div><div class="s-val">8/8 C4</div><div class="s-det">2.68s 8-img batch · 12/13 overall · 0 server errs</div></div>
+            </div>
+          </div>
+          <div class="audit-bar">
+            <span class="a-left">SIGNED PROD AUDIT: CLEAN</span>
+            <span class="a-right">gb202 2560824a · 0 panics · 0 CUDA errs · T=1.0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="footer">
+        <span>Target backbone weights are 100% frozen; Flare executes exact multi-rank vocabulary-parallel rejection sampling at every verification step</span>
+        <span>Training compute donated by Lambda Labs (8x H100 SXM5) · Signed &amp; anonymously verified on Hugging Face</span>
+      </div>
+    </div></body></html>"""
+    render_html_to_png(html, ASSETS / "production_qualification.png", 1280, 700)
+
+
 def main() -> None:
     bench = json.loads((RESULTS / "benchmarks_summary.json").read_text())
     train = json.loads((RESULTS / "training_curves.json").read_text())
@@ -1023,7 +1133,8 @@ def main() -> None:
     render_heldout_evals(bench)
     render_latency_engineering(bench)
     render_training_dynamics(train)
-    print("Rendered all 6 publication-grade 2x retina graphics to", ASSETS)
+    render_production_qualification(bench)
+    print("Rendered all 7 publication-grade 2x retina graphics to", ASSETS)
 
 
 if __name__ == "__main__":

@@ -38,12 +38,10 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
-
 from dsv41_core import (
+    DraftRoutingMode,
     DSV41Config,
     DSV41Model,
-    DraftRoutingMode,
     PrefixCache,
     ProcessMesh,
     SoloSpecCorpusDataset,
@@ -53,11 +51,15 @@ from dsv41_core import (
     enable_compiled_hot_ops,
     load_dsv41_hf_checkpoint,
     make_length_bucketed_draws,
-    make_length_weighted_draws,
     save_torch_atomic,
     solospec_tv_ce,
     solospec_window_el_ce_loss,
 )
+from fp4_fp8_frozen_autograd import (
+    convert_lora_modules_to_fp8_qat,
+    set_module_fp8_qat_enabled,
+)
+from safetensors.torch import load_file, save_file
 
 LORA_TARGET_PRESETS: dict[str, set[str]] = {
     "full_mla": {"wq_a", "wq_b", "wkv", "wo_b"},
@@ -112,6 +114,9 @@ class Stage2TrainConfig:
     use_native_kernels: bool = True
     compile_ops: bool = False
     device: str | None = None
+    fp8_merge_qat: bool = False
+    fp8_merge_qat_mode: str = "rtn"
+    fp8_merge_qat_start_step: int = 0
 
     def effective_checkpoint_every(self) -> int:
         if self.checkpoint_every is not None:
@@ -502,6 +507,14 @@ def run_stage2_training(
     if cfg.init_adapter and not cfg.resume:
         load_stage2_adapter(model, Path(cfg.init_adapter))
 
+    start_step = 0
+    if cfg.fp8_merge_qat:
+        if cfg.resume:
+            start_step = int(json.loads((Path(cfg.resume) / "train_state.json").read_text(encoding="utf-8"))["step"])
+        convert_lora_modules_to_fp8_qat(
+            model, qat_enabled=start_step >= cfg.fp8_merge_qat_start_step, qat_mode=cfg.fp8_merge_qat_mode
+        )
+
     all_params, rep_params = model.trainable_parameters()
     optimizer = torch.optim.AdamW(
         all_params,
@@ -511,7 +524,6 @@ def run_stage2_training(
         fused=(mesh.device.type == "cuda"),
     )
 
-    start_step = 0
     if cfg.resume:
         start_step = load_stage2_checkpoint(model, optimizer, Path(cfg.resume))
 
@@ -550,6 +562,8 @@ def run_stage2_training(
     t_start = time.perf_counter()
 
     for step in range(start_step, cfg.max_steps):
+        if cfg.fp8_merge_qat and step in (start_step, cfg.fp8_merge_qat_start_step):
+            set_module_fp8_qat_enabled(model, step >= cfg.fp8_merge_qat_start_step)
         t_step0 = time.perf_counter()
         cur_lr = cfg.lr * cosine_warmup_lr(step, cfg.max_steps, cfg.warmup_steps, min_ratio=0.0)
         for pg in optimizer.param_groups:
@@ -644,6 +658,9 @@ def parse_args(argv: list[str] | None = None) -> Stage2TrainConfig:
     ap.add_argument("--lora-target-set", choices=list(LORA_TARGET_PRESETS), default="full_mla")
     ap.add_argument("--lora-rank", type=int, default=256)
     ap.add_argument("--lora-alpha", type=float, default=512.0)
+    ap.add_argument("--fp8-merge-qat", action="store_true", help="Train against merged FP8 LoRA weights.")
+    ap.add_argument("--fp8-merge-qat-mode", choices=["rtn", "optimal_delta"], default="rtn")
+    ap.add_argument("--fp8-merge-qat-start-step", type=int, default=0, help="First zero-based step using merged FP8.")
     ap.add_argument("--block-len", type=int, default=8)
     ap.add_argument("--passes", type=int, default=3)
     ap.add_argument("--windows-per-seq", type=int, default=8)
@@ -691,6 +708,9 @@ def parse_args(argv: list[str] | None = None) -> Stage2TrainConfig:
         lora_target_set=ns.lora_target_set,
         lora_rank=ns.lora_rank,
         lora_alpha=ns.lora_alpha,
+        fp8_merge_qat=ns.fp8_merge_qat,
+        fp8_merge_qat_mode=ns.fp8_merge_qat_mode,
+        fp8_merge_qat_start_step=ns.fp8_merge_qat_start_step,
         block_len=ns.block_len,
         passes=ns.passes,
         windows_per_seq=ns.windows_per_seq,

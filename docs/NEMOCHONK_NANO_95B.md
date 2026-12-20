@@ -1,6 +1,8 @@
 # LocalSpark for Mistral 5 `NemoChonk-Nano-95B`
 
-**Status:** `qualified` on single-host SM120 Blackwell tensor-parallel-2 (`TP2`) with Hyperflare (Flare) `v0.7.7`; `implemented` (unqualified end-to-end) for single-host SM120 `TP1`/`TP4`, multi-host RoCE tensor parallelism, SM103, and SM121.
+**Status:** `qualified` on single-host SM120 tensor-parallel-2 (`TP2`) with Hyperflare (Flare) `v0.7.7`; `implemented` (unqualified end-to-end) for single-host SM120 `TP1`/`TP4`, multi-host RoCE tensor parallelism, SM103, and SM121.
+
+**Published signed Flare package:** [`brandonmusic/NemoChonk-Nano-95B-LocalSpark-FLARE`](https://huggingface.co/brandonmusic/NemoChonk-Nano-95B-LocalSpark-FLARE) (`gb202-tp2-202612201303`, `gb202` signed commit `7ed1f90e7a110bdff1f699d17108dcec541707d1`, `core_sha256` `5334ea3365c515f4a6fdda2ef958ad60536e6b58d189734696c7b6499c9c9ce1`, `90` companions anonymously verified against an empty trust store with stock `flare inspect`). Upstream recipe PR: [`local-inference-lab/hyperflare-recipes#582`](https://github.com/local-inference-lab/hyperflare-recipes/pull/582).
 
 **Machine-readable dataset:** [`../results/nemochonk_nano_95b_benchmarks.json`](../results/nemochonk_nano_95b_benchmarks.json)
 

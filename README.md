@@ -161,6 +161,8 @@ LocalSpark generalizes beyond DeepSeek Sparse-MLA architectures to **Mistral 5**
 
 **Status:** `qualified` on single-host SM120 `TP2` (`2x` 96 GiB NVIDIA RTX PRO 6000 Blackwell Workstation, Hyperflare `v0.7.7`, `100%` frozen target backbone); `implemented` for SM120 `TP1`/`TP4`, RoCE `TP`, SM103, and SM121. Training compute (`8x` NVIDIA H100 80GB SXM5) was donated by **Lambda Labs**.
 
+> **Published signed package & upstream PR:** The signed **Mistral 5 NemoChonk-Nano-95B LocalSpark Mode B** Flare `gb202` checkpoint (`gb202-tp2-202612201303`) is published and anonymously verified (empty trust store, `90` companions, stock Hyperflare `v0.7.7` `flare inspect`) at [`brandonmusic/NemoChonk-Nano-95B-LocalSpark-FLARE`](https://huggingface.co/brandonmusic/NemoChonk-Nano-95B-LocalSpark-FLARE) (`gb202` signed commit `7ed1f90e7a110bdff1f699d17108dcec541707d1`, `core_sha256` `5334ea3365c515f4a6fdda2ef958ad60536e6b58d189734696c7b6499c9c9ce1`). Upstream recipe support is open in [`local-inference-lab/hyperflare-recipes#582`](https://github.com/local-inference-lab/hyperflare-recipes/pull/582).
+
 ![Mistral 5 NemoChonk-Nano-95B Architecture and Placement Ablation](assets/nemochonk_architecture_and_placement.png)
 
 ### Key Technical Results

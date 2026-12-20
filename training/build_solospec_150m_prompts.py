@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Build a ~150M-token prompt pool for DeepSeek-V4.1-Flash-1214 SoloSpec / DSpark training.
 
-The builder reproduces NVIDIA's SoloSpec mixture layout over six prompt pools:
+By default the builder reproduces NVIDIA's SoloSpec mixture layout over six prompt pools:
 
 * 4 x 5% Nemotron-Post-Training-Dataset-v2 splits (`math`, `code`, `chat`, `stem`), gated on the
   Hugging Face Hub and stored as Parquet shards.
 * 2 x 40% Nemotron-Cascade-2 pools (`cascade2_sft` = non-code SFT prompts, `cascade2_rl` = code/agentic
   RL prompts), public JSONL files with heterogeneous prompt schemas.
+
+Use `--mixture agentic_swe_longctx` to stratify by length up to 65536 tokens and prioritize
+multi-turn, tool-use and unified-diff prompts from the same upstream datasets.
 
 Every row is normalized into OpenAI-style `messages` ending on a non-assistant turn, rendered with the
 DeepSeek-V4.1 chat template, filtered to `min_prompt_len <= len(prompt_ids) <= max_prompt_len`, assigned a
@@ -29,6 +32,7 @@ import fnmatch
 import glob
 import gzip
 import hashlib
+import heapq
 import json
 import logging
 import math
@@ -37,11 +41,12 @@ import random
 import re
 import time
 from array import array
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -91,6 +96,10 @@ _LEN_BIN_LABELS = (
     "1536-2048",
 )
 
+LONGCTX_LENGTH_BUCKETS = ("short_lt_2k", "mid_2k_8k", "long_8k_16k", "long_16k_32k", "long_32k_64k")
+LONGCTX_LENGTH_EDGES = (0, 2048, 8192, 16384, 32768, 65536)
+DEFAULT_LONGCTX_BUCKET_TARGETS = dict(zip(LONGCTX_LENGTH_BUCKETS, (0.25, 0.25, 0.20, 0.18, 0.12)))
+
 _ROLE_MAP = {
     "user": "user",
     "human": "user",
@@ -122,7 +131,7 @@ class SourcePoolSpec:
 
     Attributes:
         name: Stable source pool key used in manifests and output records.
-        weight: Mixture weight in the recipe; the six specs sum to 1.0.
+        weight: Mixture weight in the recipe; the specs sum to 1.0.
         repo_id: Hugging Face dataset repository id.
         files: Exact relative file paths in the repository.
         glob_pattern: Equivalent repository glob for parity with the YAML recipe.
@@ -237,12 +246,63 @@ MIXTURE_SPECS: tuple[SourcePoolSpec, ...] = (
 )
 
 MIXTURE_SPEC_BY_NAME: dict[str, SourcePoolSpec] = {s.name: s for s in MIXTURE_SPECS}
+_SFT = MIXTURE_SPEC_BY_NAME["cascade2_sft"]
+_RL = MIXTURE_SPEC_BY_NAME["cascade2_rl"]
+AGENTIC_SWE_LONGCTX_MIXTURE_SPECS: tuple[SourcePoolSpec, ...] = (
+    replace(
+        _SFT, name="cascade2_swe_agentic", weight=0.25,
+        files=("swe/swe_agentic.jsonl", "swe/swe_agentless.jsonl"),
+        schema_hint="SWE agentic and agentless SFT messages.",
+    ),
+    replace(
+        _SFT, name="cascade2_terminal_agent", weight=0.15,
+        files=("terminal_agent/terminal_agent.jsonl", "conversational_agent/conversational_agent.jsonl"),
+        schema_hint="Terminal and conversational agent SFT messages.",
+    ),
+    replace(
+        _RL, name="cascade2_swe_rl", weight=0.25, files=("SWE-RL/train.jsonl",),
+        schema_hint="SWE-RL responses_create_params.input or metadata.problem_statement.",
+    ),
+    replace(
+        _RL, name="cascade2_multi_rl", weight=0.15,
+        files=("multi-domain-RL/train.jsonl", "IF-RL/train.jsonl", "MOPD/train.jsonl"),
+        schema_hint="Multi-domain RL responses_create_params.input or prompt fields.",
+    ),
+    replace(MIXTURE_SPEC_BY_NAME["v2_code"], weight=0.10),
+    MIXTURE_SPEC_BY_NAME["v2_math"],
+    replace(
+        _SFT, name="cascade2_sft_general", weight=0.05,
+        files=tuple(f for f in _SFT.files if f.startswith(("chat/", "science/", "instruction_following/", "math/"))),
+        schema_hint="General chat, science, instruction-following and math SFT messages.",
+    ),
+)
+MIXTURE_PRESETS: dict[str, tuple[SourcePoolSpec, ...]] = {
+    "solospec_default": MIXTURE_SPECS,
+    "agentic_swe_longctx": AGENTIC_SWE_LONGCTX_MIXTURE_SPECS,
+}
+# Standalone lookups use the default weight for sources shared by both presets.
+_ALL_SPECS_BY_NAME = {s.name: s for s in (*AGENTIC_SWE_LONGCTX_MIXTURE_SPECS, *MIXTURE_SPECS)}
 SOURCE_NAME_ALIASES = {
     "cascade2_noncode": "cascade2_sft",
     "cascade2_code": "cascade2_rl",
 }
 
 _SKIPPABLE_ACCESS_STATUSES = frozenset({"gated", "unauthorized", "local_unavailable"})
+
+
+def get_mixture_specs(name: str) -> tuple[SourcePoolSpec, ...]:
+    if name not in MIXTURE_PRESETS:
+        raise ValueError(f"Unknown mixture {name!r}; expected one of {sorted(MIXTURE_PRESETS)}")
+    return MIXTURE_PRESETS[name]
+
+
+def _prompt_limit(mixture: str, max_prompt_len: int | None) -> int:
+    if mixture == "agentic_swe_longctx":
+        if max_prompt_len is None:
+            return LONGCTX_LENGTH_EDGES[-1]
+        if max_prompt_len > LONGCTX_LENGTH_EDGES[-1]:
+            raise ValueError("agentic_swe_longctx supports max_prompt_len up to 65536")
+    return MAX_PROMPT_TOKENS if max_prompt_len is None else max_prompt_len
 
 
 # ---------------------------------------------------------------------------
@@ -294,9 +354,7 @@ class DatasetAccessError(RuntimeError):
 def _is_nonempty(value: Any) -> bool:
     if value is None:
         return False
-    if isinstance(value, (str, bytes, list, tuple, Mapping)) and len(value) == 0:
-        return False
-    return True
+    return not (isinstance(value, (str, bytes, list, tuple, Mapping)) and len(value) == 0)
 
 
 def _validate_rank(rank: int, world_size: int) -> None:
@@ -337,8 +395,8 @@ def _resolve_hf_token(token: str | None = None) -> str | None:
         tok = get_token()
         if tok:
             return str(tok)
-    except Exception:
-        pass
+    except (ImportError, OSError, ValueError):
+        logger.debug("Hub token lookup unavailable; using environment settings")
     return os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
 
@@ -649,10 +707,9 @@ def _normalize_message(msg: Any) -> tuple[dict[str, Any] | None, str]:
         return None, "invalid_role"
 
     content = msg.get("content")
-    if role == "user" and msg.get("content_blocks") is not None:
-        content = msg.get("content_blocks")
-    elif role == "tool" and msg.get("content_blocks") and not isinstance(content, str):
-        content = msg.get("content_blocks")
+    blocks = msg.get("content_blocks")
+    if (role == "user" and blocks is not None) or (role == "tool" and blocks and not isinstance(content, str)):
+        content = blocks
     if content is None and "value" in msg:
         content = msg.get("value")
     if content is None and isinstance(msg.get("text"), str):
@@ -897,9 +954,7 @@ def _has_message_content(msg: Mapping[str, Any]) -> bool:
         return True
     if msg.get("tool_calls"):
         return True
-    if msg.get("reasoning_content"):
-        return True
-    return False
+    return bool(msg.get("reasoning_content"))
 
 
 def _extract_prompt_messages_impl(record: Any) -> tuple[tuple[list[dict[str, Any]], list[dict[str, Any]] | None] | None, str]:
@@ -1119,7 +1174,7 @@ def _coerce_ids(obj: Any) -> list[int] | None:
     if hasattr(obj, "tolist"):
         try:
             obj = obj.tolist()
-        except Exception:
+        except (TypeError, ValueError, RuntimeError):
             return None
     if not isinstance(obj, (list, tuple)):
         return None
@@ -1152,6 +1207,7 @@ def _extract_input_ids_from_output(tokenizer: Any, out: Any) -> list[int] | None
             try:
                 encoded = tokenizer.encode(out, add_special_tokens=False)
             except Exception:
+                logger.debug("Tokenizer rejected rendered prompt", exc_info=True)
                 return None
             return _coerce_ids(encoded)
         return None
@@ -1161,7 +1217,7 @@ def _extract_input_ids_from_output(tokenizer: Any, out: Any) -> list[int] | None
             ids = out.get("ids")
         return _coerce_ids(ids)
     if hasattr(out, "input_ids"):
-        return _coerce_ids(getattr(out, "input_ids"))
+        return _coerce_ids(out.input_ids)
     return _coerce_ids(out)
 
 
@@ -1173,9 +1229,7 @@ def _looks_like_signature_type_error(message: str) -> bool:
         return True
     if "required argument" in m or "missing" in m and "argument" in m:
         return True
-    if "unexpected" in m and ("argument" in m or "keyword" in m):
-        return True
-    return False
+    return bool("unexpected" in m and ("argument" in m or "keyword" in m))
 
 
 def render_prompt_ids(
@@ -1258,6 +1312,7 @@ def render_prompt_ids(
                 return None
             continue
         except Exception:
+            logger.debug("Chat template rejected prompt", exc_info=True)
             return None
         return _extract_input_ids_from_output(tokenizer, out)
     return None
@@ -1376,13 +1431,10 @@ def _iter_jsonl_file(
     max_bytes: int | None,
     compressed: bool,
 ) -> Iterator[dict[str, Any]]:
-    if compressed:
-        f = gzip.open(path, "rt", encoding="utf-8", errors="strict")
-    else:
-        f = open(path, "r", encoding="utf-8", errors="strict")
+    opener = gzip.open if compressed else open
     bad = 0
     bytes_seen = 0
-    try:
+    with opener(path, "rt", encoding="utf-8", errors="strict") as f:
         for idx, line in enumerate(f):
             if max_bytes is not None:
                 bytes_seen += len(line.encode("utf-8"))
@@ -1400,8 +1452,6 @@ def _iter_jsonl_file(
                 continue
             if isinstance(obj, Mapping):
                 yield dict(obj)
-    finally:
-        f.close()
     if bad:
         logger.warning("Skipped %d malformed JSON lines in %s", bad, path)
 
@@ -1460,8 +1510,8 @@ def _iter_parquet_file(
     if pq is not None:
         try:
             parquet_file = pq.ParquetFile(path)
-        except Exception as exc:
-            logger.debug("pyarrow failed to open %s (%s); falling back to datasets", path, exc)
+        except Exception:
+            logger.debug("pyarrow failed to open %s; falling back to datasets", path, exc_info=True)
             parquet_file = None
 
     if parquet_file is not None:
@@ -1814,7 +1864,7 @@ def iter_source_records(
 ) -> Iterator[dict[str, Any]]:
     """Stream records for one mixture source from local paths or the Hugging Face Hub.
 
-    ``source`` may be a ``SourcePoolSpec``, a source name/alias from ``MIXTURE_SPECS``, or a local
+    ``source`` may be a ``SourcePoolSpec``, a source name/alias from either preset, or a local
     path. Passing ``local_path`` overrides Hub access and accepts a file, directory, glob, or list
     of paths.
     """
@@ -1823,11 +1873,8 @@ def iter_source_records(
     if isinstance(source, SourcePoolSpec):
         spec = source
     elif isinstance(source, str):
-        if source in MIXTURE_SPEC_BY_NAME:
-            spec = MIXTURE_SPEC_BY_NAME[source]
-        elif source in SOURCE_NAME_ALIASES:
-            spec = MIXTURE_SPEC_BY_NAME[SOURCE_NAME_ALIASES[source]]
-        elif local_path is None:
+        spec = _ALL_SPECS_BY_NAME.get(SOURCE_NAME_ALIASES.get(source, source))
+        if spec is None and local_path is None:
             local_path = source
 
     if local_path is not None:
@@ -1871,10 +1918,9 @@ def _resolve_spec(source: SourcePoolSpec | str) -> SourcePoolSpec:
     if isinstance(source, SourcePoolSpec):
         return source
     if isinstance(source, str):
-        if source in MIXTURE_SPEC_BY_NAME:
-            return MIXTURE_SPEC_BY_NAME[source]
-        if source in SOURCE_NAME_ALIASES:
-            return MIXTURE_SPEC_BY_NAME[SOURCE_NAME_ALIASES[source]]
+        spec = _ALL_SPECS_BY_NAME.get(SOURCE_NAME_ALIASES.get(source, source))
+        if spec is not None:
+            return spec
     raise ValueError(f"Unknown source specification: {source!r}")
 
 
@@ -1945,6 +1991,7 @@ def _probe_hf_file(
             entry["size"] = int(size) if size is not None else None
             return entry
         except Exception as exc:
+            logger.debug("Dataset metadata probe failed", exc_info=True)
             status = _hf_error_status(exc)
             name = type(exc).__name__
             if status in (401, 403, 404) or "Gated" in name or "NotFound" in name:
@@ -1969,7 +2016,7 @@ def _probe_hf_file(
     try:
         with httpx.Client(follow_redirects=True, timeout=timeout) as client:
             resp = client.head(url, headers=headers)
-    except Exception as exc:
+    except (httpx.HTTPError, OSError, ValueError) as exc:
         entry["error"] = f"{type(exc).__name__}: {exc}"
         entry["error_class"] = type(exc).__name__
         return entry
@@ -2085,6 +2132,7 @@ def probe_source_access(
             report["actionable_message"] = _gated_actionable_message(spec)
         return report
     except Exception as exc:
+        logger.debug("Dataset file resolution failed", exc_info=True)
         report["status"] = "connection_error"
         report["message"] = f"Failed to resolve files in {spec.repo_id!r}: {exc}"
         return report
@@ -2146,11 +2194,15 @@ def check_all_sources_access(
     token: str | None = None,
     allow_skip_gated: bool = False,
     timeout: float = 30.0,
+    mixture: str = "solospec_default",
+    hf_files_override: Any = None,
 ) -> dict[str, Any]:
-    """Probe accessibility of all six mixture sources without downloading dataset content."""
-    local_map = _normalize_local_sources(local_sources)
+    """Probe the selected mixture without downloading dataset content."""
+    specs = get_mixture_specs(mixture)
+    local_map = _normalize_local_sources(local_sources, specs)
+    hf_files_map = _normalize_hf_files_override(hf_files_override, specs)
     reports: list[dict[str, Any]] = []
-    for spec in MIXTURE_SPECS:
+    for spec in specs:
         local_val = local_map.get(spec.name, _MISSING)
         if local_val is None or local_val is False:
             reports.append(
@@ -2176,7 +2228,7 @@ def check_all_sources_access(
         elif local_val is not _MISSING:
             reports.append(probe_source_access(spec, local_path=local_val, token=token, timeout=timeout))
         else:
-            reports.append(probe_source_access(spec, token=token, timeout=timeout))
+            reports.append(probe_source_access(spec, files=hf_files_map.get(spec.name), token=token, timeout=timeout))
 
     all_accessible = all(r["accessible"] for r in reports)
     gated_sources = [r["source"] for r in reports if r["status"] in ("gated", "unauthorized")]
@@ -2187,9 +2239,7 @@ def check_all_sources_access(
         if not r["accessible"]
         and not (allow_skip_gated and r["status"] in _SKIPPABLE_ACCESS_STATUSES)
     ]
-    if all_accessible:
-        exit_code = 0
-    elif allow_skip_gated and not hard_failures:
+    if all_accessible or allow_skip_gated and not hard_failures:
         exit_code = 0
     else:
         exit_code = 2
@@ -2201,7 +2251,8 @@ def check_all_sources_access(
             actionable.append(msg)
 
     return {
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
+        "mixture": mixture,
         "allow_skip_gated": allow_skip_gated,
         "all_accessible": all_accessible,
         "gated_sources": gated_sources,
@@ -2242,7 +2293,7 @@ def allocate_quotas(total: int, weights: Sequence[float]) -> list[int]:
         return [0] * len(weights_list)
 
     raw = [w * total / total_weight for w in weights_list]
-    floors = [int(math.floor(x)) for x in raw]
+    floors = [math.floor(x) for x in raw]
     remainder = total - sum(floors)
     if remainder > 0:
         order = sorted(
@@ -2262,6 +2313,127 @@ def allocate_quotas(total: int, weights: Sequence[float]) -> list[int]:
     return floors
 
 
+def longctx_length_bucket(prompt_len: int) -> str:
+    index = bisect_right(LONGCTX_LENGTH_EDGES, prompt_len, 1, len(LONGCTX_LENGTH_BUCKETS)) - 1
+    return LONGCTX_LENGTH_BUCKETS[index]
+
+
+def classify_prompt_signals(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+    prompt_len: int,
+) -> dict[str, Any]:
+    has_tools = bool(tools)
+    has_diff = False
+    turns = 0
+    for message in messages:
+        role = message.get("role")
+        turns += role != "system"
+        content = message.get("content", message.get("text"))
+        text = _content_text_for_dedup(content)
+        if isinstance(content, (tuple, list)):
+            for block in content:
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    text += "\n" + _content_text_for_dedup(block.get("content"))
+        if role == "tool" or (
+            role == "assistant" and (message.get("tool_calls") or message.get("function_call") or "<tool_call>" in text)
+        ):
+            has_tools = True
+        if "diff --git " in text or ("--- a/" in text and "+++ b/" in text) or "@@ -" in text:
+            has_diff = True
+    return {
+        "has_tool_calls": has_tools,
+        "has_unified_diff": has_diff,
+        "num_turns": turns,
+        "is_multi_turn": turns >= 3,
+        "length_bucket": longctx_length_bucket(prompt_len),
+    }
+
+
+def compute_curriculum_weight(
+    prompt_len: int,
+    signals: Mapping[str, Any],
+    *,
+    longctx_boost: float = 1.75,
+    tool_call_boost: float = 1.5,
+    unified_diff_boost: float = 1.6,
+    multi_turn_boost: float = 1.25,
+) -> float:
+    weight = longctx_boost if prompt_len >= 8192 else 1.0
+    if signals.get("has_tool_calls"):
+        weight *= tool_call_boost
+    if signals.get("has_unified_diff"):
+        weight *= unified_diff_boost
+    if signals.get("is_multi_turn"):
+        weight *= multi_turn_boost
+    return float(weight)
+
+
+def allocate_length_stratified_quotas(
+    total_quota: int, bucket_targets: Mapping[str, float] | None = None,
+) -> dict[str, int]:
+    targets = DEFAULT_LONGCTX_BUCKET_TARGETS if bucket_targets is None else bucket_targets
+    unknown = targets.keys() - set(LONGCTX_LENGTH_BUCKETS)
+    if unknown:
+        raise ValueError(f"Unknown length buckets: {sorted(unknown)}")
+    counts = allocate_quotas(total_quota, [targets.get(name, 0.0) for name in LONGCTX_LENGTH_BUCKETS])
+    return dict(zip(LONGCTX_LENGTH_BUCKETS, counts))
+
+
+class _CurriculumReservoir:
+    """Keep each bucket's best quota plus the best overflow across buckets, in bounded space."""
+
+    def __init__(self, capacity: int, seed: int, targets: Mapping[str, float] | None = None):
+        self.quotas = allocate_length_stratified_quotas(capacity, targets)
+        self.heaps: dict[str, list[tuple[float, float, int, Any]]] = {b: [] for b in self.quotas}
+        self.rng = random.Random(seed)
+        self.capacity = capacity
+        self.seen = 0
+
+    def add(self, item: Any, bucket: str, weight: float) -> Any:
+        if bucket not in self.heaps:
+            raise ValueError(f"Unknown length bucket: {bucket!r}")
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"Invalid curriculum_weight: {weight!r}")
+        self.seen += 1
+        heapq.heappush(self.heaps[bucket], (weight, self.rng.random(), self.seen, item))
+        if self.seen <= self.capacity:
+            return None
+        # Only overflow can be evicted. A rare long prompt can reclaim its reserved slot
+        # even if the file started with many more high-weight short prompts.
+        overflow = (heap for name, heap in self.heaps.items() if len(heap) > self.quotas[name])
+        return heapq.heappop(min(overflow, key=lambda heap: heap[0]))[-1]
+
+    def items(self) -> list[Any]:
+        return [entry[-1] for heap in self.heaps.values() for entry in heap]
+
+
+def select_curriculum_records(
+    records: Sequence[Mapping[str, Any]],
+    target_count: int,
+    *,
+    bucket_targets: Mapping[str, float] | None = None,
+    seed: int = DEFAULT_SEED,
+) -> list[dict[str, Any]]:
+    """Select without replacement, using the seed only to break priority ties."""
+    reservoir = _CurriculumReservoir(target_count, seed, bucket_targets)
+    if not target_count:
+        return []
+    for record in records:
+        signals = record.get("signals") or record.get("curriculum_signals") or record
+        bucket = record.get("length_bucket") or signals.get("length_bucket")
+        length = record.get("prompt_len")
+        if length is None:
+            length = LONGCTX_LENGTH_EDGES[LONGCTX_LENGTH_BUCKETS.index(bucket)] if bucket else len(record["prompt_ids"])
+        weight = record.get("curriculum_weight")
+        if weight is None:
+            if signals is record and not any(k in record for k in ("has_tool_calls", "has_unified_diff", "is_multi_turn")):
+                signals = classify_prompt_signals(record.get("messages", ()), record.get("tools"), length)
+            weight = compute_curriculum_weight(length, signals)
+        reservoir.add(record, bucket or longctx_length_bucket(length), float(weight))
+    return [r if isinstance(r, dict) else dict(r) for r in reservoir.items()]
+
+
 @dataclass
 class SampledPrompt:
     """One filtered, rendered prompt retained by a source reservoir."""
@@ -2274,10 +2446,16 @@ class SampledPrompt:
     source_id: str
     tools: list[dict[str, Any]] | None = None
     dedup_key: str = ""
+    signals: dict[str, Any] | None = None
+    curriculum_weight: float = 1.0
 
     @property
     def prompt_len(self) -> int:
         return len(self.prompt_ids)
+
+    @property
+    def length_bucket(self) -> str:
+        return self.signals["length_bucket"] if self.signals is not None else longctx_length_bucket(self.prompt_len)
 
     def to_record(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -2291,6 +2469,10 @@ class SampledPrompt:
         }
         if self.tools:
             record["tools"] = self.tools
+        if self.signals is not None:
+            record["signals"] = self.signals
+            record["length_bucket"] = self.signals["length_bucket"]
+            record["curriculum_weight"] = self.curriculum_weight
         return record
 
 
@@ -2326,6 +2508,7 @@ class _FileTask:
     token: str | None
     http_timeout: float
     file_size: int | None
+    use_curriculum: bool = False
 
 
 def _derive_reservoir_seed(seed: int, spec_index: int, file_index: int) -> int:
@@ -2349,7 +2532,7 @@ def _compute_max_scan_records(file_quota: int, max_scan_multiplier: float | None
         return None
     if mult < 1.0:
         raise ValueError("max_scan_multiplier must be >= 1.0, or <= 0/None to disable")
-    return max(1, int(math.ceil(file_quota * mult)))
+    return max(1, math.ceil(file_quota * mult))
 
 
 def _derive_source_id(
@@ -2378,7 +2561,10 @@ def _process_file_task(task: _FileTask) -> dict[str, Any]:
     rows_scanned = 0
     valid_rows = 0
     capacity = max(1, int(task.reservoir_capacity))
-    rng = random.Random(_derive_reservoir_seed(task.seed, task.spec_index, task.file_index))
+    seed = _derive_reservoir_seed(task.seed, task.spec_index, task.file_index)
+    rng = random.Random(seed)
+    curriculum = _CurriculumReservoir(capacity, seed) if task.use_curriculum else None
+    retained: set[tuple[str, float]] = set()
 
     if task.local:
         reader = iter_local_records(task.filename, max_bytes=task.max_scan_bytes)
@@ -2427,6 +2613,15 @@ def _process_file_task(task: _FileTask) -> dict[str, Any]:
                 continue
 
             valid_rows += 1
+            key = prompt_dedup_key(messages)
+            signals = None
+            weight = 1.0
+            if curriculum is not None:
+                signals = classify_prompt_signals(messages, tools, plen)
+                weight = compute_curriculum_weight(plen, signals)
+                if (key, weight) in retained:
+                    skip_reasons["duplicate"] += 1
+                    continue
             try:
                 ids_store: Sequence[int] = array("I", prompt_ids)
             except (OverflowError, TypeError, ValueError):
@@ -2440,10 +2635,17 @@ def _process_file_task(task: _FileTask) -> dict[str, Any]:
                 source_pool=task.spec.name,
                 source_id=_derive_source_id(task.spec.name, task.filename, rows_scanned - 1, row),
                 tools=tools,
-                dedup_key=prompt_dedup_key(messages),
+                dedup_key=key,
+                signals=signals,
+                curriculum_weight=weight,
             )
 
-            if len(reservoir) < capacity:
+            if curriculum is not None:
+                retained.add((key, weight))
+                dropped = curriculum.add(prompt, prompt.length_bucket, weight)
+                if dropped is not None:
+                    retained.remove((dropped.dedup_key, dropped.curriculum_weight))
+            elif len(reservoir) < capacity:
                 reservoir.append(prompt)
             else:
                 slot = rng.randrange(valid_rows)
@@ -2454,12 +2656,12 @@ def _process_file_task(task: _FileTask) -> dict[str, Any]:
         if callable(close):
             try:
                 close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError):
+                logger.debug("Failed to close source reader", exc_info=True)
 
     elapsed = time.monotonic() - started
     return {
-        "reservoir": reservoir,
+        "reservoir": curriculum.items() if curriculum is not None else reservoir,
         "reservoir_capacity": capacity,
         "max_scan_records": task.max_scan_records,
         "rows_scanned": rows_scanned,
@@ -2475,6 +2677,7 @@ def _select_prompts_with_exact_quotas(
     effective_weights: Sequence[float],
     target_prompts: int,
     redistribute_shortfall: bool,
+    curriculum_seed: int | None = None,
 ) -> tuple[dict[str, list[SampledPrompt]], dict[str, dict[str, Any]]]:
     """Deduplicate candidates across sources and allocate exact per-source quotas.
 
@@ -2493,7 +2696,10 @@ def _select_prompts_with_exact_quotas(
         seen: set[str] = set()
         uniqued: list[SampledPrompt] = []
         dups = 0
-        for prompt in source_candidates.get(plan.spec.name, ()):
+        candidates = source_candidates.get(plan.spec.name, ())
+        if curriculum_seed is not None:
+            candidates = sorted(candidates, key=lambda p: p.curriculum_weight, reverse=True)
+        for prompt in candidates:
             key = prompt.dedup_key or prompt_dedup_key(prompt.messages)
             prompt.dedup_key = key
             if key in seen:
@@ -2581,6 +2787,28 @@ def _select_prompts_with_exact_quotas(
             if progressed == 0:
                 break
 
+    if curriculum_seed is not None:
+        # Preserve the exact deduplicated source counts. Allocate less flexible sources
+        # first and carry the remaining global length targets forward to avoid rounding
+        # the same tiny quotas up in every source.
+        remaining_lengths = allocate_length_stratified_quotas(sum(map(len, selected)))
+
+        def bucket_count(idx: int) -> int:
+            return len({p.length_bucket for pool in (selected[idx], surplus_clean[idx]) for p in pool})
+
+        for i in sorted(range(n), key=bucket_count):
+            if not selected[i]:
+                continue
+            if surplus_clean[i]:
+                choice = _CurriculumReservoir(len(selected[i]), curriculum_seed + i, remaining_lengths)
+                for pool in (selected[i], surplus_clean[i]):
+                    for prompt in pool:
+                        choice.add(prompt, prompt.length_bucket, prompt.curriculum_weight)
+                selected[i] = choice.items()
+            for prompt in selected[i]:
+                bucket = prompt.length_bucket
+                remaining_lengths[bucket] = max(0, remaining_lengths[bucket] - 1)
+
     surplus_unused = [len(pool) for pool in surplus_clean]
     stats: dict[str, dict[str, Any]] = {}
     for i, plan in enumerate(plans):
@@ -2597,19 +2825,19 @@ def _select_prompts_with_exact_quotas(
     return selected_by_name, stats
 
 
-def _normalize_local_sources(local_sources: Any) -> dict[str, Any]:
+def _normalize_local_sources(local_sources: Any, specs: Sequence[SourcePoolSpec] = MIXTURE_SPECS) -> dict[str, Any]:
     if local_sources is None:
         return {}
     if not isinstance(local_sources, Mapping):
         raise TypeError("local_sources must be a mapping of source name to local path(s)")
     out: dict[str, Any] = {}
+    names = {s.name for s in specs}
     for raw_key, value in local_sources.items():
         key = str(raw_key)
         name = SOURCE_NAME_ALIASES.get(key, key)
-        if name not in MIXTURE_SPEC_BY_NAME:
+        if name not in names:
             raise ValueError(
-                f"Unknown source name {raw_key!r} in local_sources; valid names: "
-                f"{sorted(MIXTURE_SPEC_BY_NAME)} (aliases: {sorted(SOURCE_NAME_ALIASES)})"
+                f"Unknown source name {raw_key!r} in local_sources; valid names: {sorted(names)}"
             )
         if name in out:
             raise ValueError(f"Duplicate local source mapping for {name!r}")
@@ -2629,19 +2857,19 @@ def _normalize_local_sources(local_sources: Any) -> dict[str, Any]:
     return out
 
 
-def _normalize_hf_files_override(mapping: Any) -> dict[str, list[str]]:
+def _normalize_hf_files_override(mapping: Any, specs: Sequence[SourcePoolSpec] = MIXTURE_SPECS) -> dict[str, list[str]]:
     if mapping is None:
         return {}
     if not isinstance(mapping, Mapping):
         raise TypeError("hf_files_override must be a mapping of source name to file list or glob")
     out: dict[str, list[str]] = {}
+    names = {s.name for s in specs}
     for raw_key, value in mapping.items():
         key = str(raw_key)
         name = SOURCE_NAME_ALIASES.get(key, key)
-        if name not in MIXTURE_SPEC_BY_NAME:
+        if name not in names:
             raise ValueError(
-                f"Unknown source name {raw_key!r} in hf_files_override; valid names: "
-                f"{sorted(MIXTURE_SPEC_BY_NAME)}"
+                f"Unknown source name {raw_key!r} in hf_files_override; valid names: {sorted(names)}"
             )
         if value is None:
             continue
@@ -2674,7 +2902,7 @@ def resolve_target_prompts(
         )
     if avg_continuation_tokens is None or avg_continuation_tokens <= 0:
         raise ValueError(f"avg_continuation_tokens must be > 0, got {avg_continuation_tokens}")
-    return int(round(float(target_continuation_tokens) / float(avg_continuation_tokens)))
+    return round(float(target_continuation_tokens) / float(avg_continuation_tokens))
 
 
 def _percentile(sorted_values: Sequence[int], q: float) -> float:
@@ -2684,8 +2912,8 @@ def _percentile(sorted_values: Sequence[int], q: float) -> float:
     if n == 1:
         return float(sorted_values[0])
     pos = q * (n - 1)
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
     if lo == hi:
         return float(sorted_values[lo])
     return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo))
@@ -2731,6 +2959,17 @@ def _length_histogram(lengths: Sequence[int]) -> dict[str, int]:
         if not placed:
             histogram["other"] += 1
     return histogram
+
+
+def _curriculum_metadata(mixture: str, prompts: Sequence[SampledPrompt]) -> dict[str, Any]:
+    counts = dict.fromkeys(LONGCTX_LENGTH_BUCKETS, 0)
+    totals = dict.fromkeys(("has_tool_calls", "has_unified_diff", "is_multi_turn", "num_turns"), 0)
+    for prompt in prompts:
+        signals = prompt.signals or classify_prompt_signals(prompt.messages, prompt.tools, prompt.prompt_len)
+        counts[signals["length_bucket"]] += 1
+        for name in totals:
+            totals[name] += signals[name]
+    return {"mixture": mixture, "length_bucket_counts": counts, "curriculum_signals": totals}
 
 
 def load_tokenizer(tokenizer_name_or_path: str) -> Any:
@@ -2793,8 +3032,9 @@ def build_prompt_pool(
     target_prompts: int | None = None,
     target_continuation_tokens: int = DEFAULT_TARGET_CONTINUATION_TOKENS,
     avg_continuation_tokens: float = DEFAULT_AVG_CONTINUATION_TOKENS,
+    mixture: str = "solospec_default",
     min_prompt_len: int = MIN_PROMPT_TOKENS,
-    max_prompt_len: int = MAX_PROMPT_TOKENS,
+    max_prompt_len: int | None = None,
     think_prob: float = DEFAULT_THINK_PROB,
     reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     seed: int = DEFAULT_SEED,
@@ -2829,6 +3069,9 @@ def build_prompt_pool(
     Each record is compatible with SoloSpec's ``PromptStream`` (``messages`` field) and
     Model-Optimizer's ``generate_corpus.py --prompts`` (``messages``/``source_id`` fields).
     """
+    specs = get_mixture_specs(mixture)
+    use_curriculum = mixture == "agentic_swe_longctx"
+    max_prompt_len = _prompt_limit(mixture, max_prompt_len)
     if min_prompt_len < 1:
         raise ValueError(f"min_prompt_len must be >= 1, got {min_prompt_len}")
     if max_prompt_len < min_prompt_len:
@@ -2873,15 +3116,15 @@ def build_prompt_pool(
     target = resolve_target_prompts(
         target_prompts, target_continuation_tokens, avg_continuation_tokens
     )
-    local_map = _normalize_local_sources(local_sources)
-    hf_files_map = _normalize_hf_files_override(hf_files_override)
+    local_map = _normalize_local_sources(local_sources, specs)
+    hf_files_map = _normalize_hf_files_override(hf_files_override, specs)
 
     tokenizer_label = (
         tokenizer_name_or_path
         if tokenizer is None
         else str(getattr(tokenizer, "name_or_path", "") or "<provided>")
     )
-    generated_at = datetime.now(timezone.utc).isoformat()
+    generated_at = datetime.now(UTC).isoformat()
 
     # Empty pool is a valid edge case: avoid tokenizer/network work entirely.
     if target == 0:
@@ -2925,7 +3168,8 @@ def build_prompt_pool(
             "redistribute_shortfall": redistribute_shortfall,
             "shards": [],
             "merged_jsonl": None,
-            "mixture_weights_requested": {s.name: s.weight for s in MIXTURE_SPECS},
+            **_curriculum_metadata(mixture, ()),
+            "mixture_weights_requested": {s.name: s.weight for s in specs},
             "mixture_weights_effective": {},
             "skipped_sources": [],
             "total_shortfall": 0,
@@ -2940,7 +3184,7 @@ def build_prompt_pool(
                     "planned_quota": 0,
                     "final_selected": 0,
                 }
-                for s in MIXTURE_SPECS
+                for s in specs
             },
             "totals": empty_totals,
         }
@@ -2954,7 +3198,7 @@ def build_prompt_pool(
     skipped_sources: list[dict[str, Any]] = []
     skipped_by_name: dict[str, dict[str, Any]] = {}
 
-    for spec_index, spec in enumerate(MIXTURE_SPECS):
+    for spec_index, spec in enumerate(specs):
         local_val = local_map.get(spec.name, _MISSING)
 
         if local_val is None or local_val is False:
@@ -3101,7 +3345,7 @@ def build_prompt_pool(
                     "status": "skipped_empty_file_or_zero_quota",
                 }
                 continue
-            capacity = max(fq + 1, int(math.ceil(fq * dedup_overprovision)) + 2)
+            capacity = max(fq + 1, math.ceil(fq * dedup_overprovision) + 2)
             max_scan = _compute_max_scan_records(fq, max_scan_multiplier)
             tasks.append(
                 _FileTask(
@@ -3123,6 +3367,7 @@ def build_prompt_pool(
                     token=token,
                     http_timeout=http_timeout,
                     file_size=size,
+                    use_curriculum=use_curriculum,
                 )
             )
 
@@ -3239,6 +3484,7 @@ def build_prompt_pool(
         effective_weights,
         target,
         redistribute_shortfall,
+        curriculum_seed=seed if use_curriculum else None,
     )
 
     all_selected: list[SampledPrompt] = []
@@ -3358,9 +3604,9 @@ def build_prompt_pool(
                 )
                 f.write("\n")
 
-    # Assemble manifest across all six requested sources (built or skipped).
+    # Assemble manifest across all requested sources (built or skipped).
     sources_manifest: dict[str, dict[str, Any]] = {}
-    for spec in MIXTURE_SPECS:
+    for spec in specs:
         if spec.name in built_reports:
             sources_manifest[spec.name] = built_reports[spec.name]
         else:
@@ -3403,7 +3649,8 @@ def build_prompt_pool(
         "dedup_overprovision": dedup_overprovision,
         "shards": shard_entries,
         "merged_jsonl": merged_jsonl_name,
-        "mixture_weights_requested": {s.name: s.weight for s in MIXTURE_SPECS},
+        **_curriculum_metadata(mixture, all_selected),
+        "mixture_weights_requested": {s.name: s.weight for s in specs},
         "mixture_weights_effective": {
             plan.spec.name: round(float(eff_w), 12)
             for plan, eff_w in zip(plans_raw, effective_weights)
@@ -3449,12 +3696,23 @@ def _load_json_mapping_arg(path: str | None, flag: str) -> dict[str, Any] | None
     if data is None:
         return None
     if not isinstance(data, Mapping):
-        raise ValueError(f"{flag} must contain a JSON object mapping source names to values")
+        raise TypeError(f"{flag} must contain a JSON object mapping source names to values")
     return dict(data)
 
 
+class _PromptArgumentParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None) -> argparse.Namespace:
+        parsed = super().parse_args(args, namespace)
+        explicit = parsed.max_prompt_len if parsed.max_prompt_len is not None else parsed.longctx_max_prompt_len
+        try:
+            parsed.max_prompt_len = _prompt_limit(parsed.mixture, explicit)
+        except ValueError as exc:
+            self.error(str(exc))
+        return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _PromptArgumentParser(
         description=(
             "Build a streaming ~150M-token prompt pool for DeepSeek-V4.1-Flash-1214 "
             "SoloSpec / DSpark training following NVIDIA's qwen3_8b.yaml mixture."
@@ -3489,7 +3747,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Average generated continuation length used for the prompt count (~1750).",
     )
     parser.add_argument("--min-prompt-len", type=int, default=MIN_PROMPT_TOKENS)
-    parser.add_argument("--max-prompt-len", type=int, default=MAX_PROMPT_TOKENS)
+    parser.add_argument("--mixture", choices=sorted(MIXTURE_PRESETS), default="solospec_default")
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--max-prompt-len", type=int, help="Defaults to 2048, or 65536 for agentic_swe_longctx.")
+    limits.add_argument("--longctx-max-prompt-len", type=int, help="Explicit long-context prompt limit.")
     parser.add_argument("--think-prob", type=float, default=DEFAULT_THINK_PROB)
     parser.add_argument("--reasoning-effort", default=DEFAULT_REASONING_EFFORT)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -3516,8 +3777,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--local-sources-json",
         default=None,
         help=(
-            "JSON mapping source names (v2_math, v2_code, v2_chat, v2_stem, cascade2_sft, "
-            "cascade2_rl; aliases cascade2_noncode/cascade2_code) to local files, directories, "
+            "JSON mapping source names from the selected mixture to local files, directories, "
             "or lists of paths. Use null/false to mark a source unavailable."
         ),
     )
@@ -3563,9 +3823,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_arg_parser().parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parse_args(argv)
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -3577,6 +3840,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_access:
             report = check_all_sources_access(
                 local_sources=local_sources,
+                mixture=args.mixture,
+                hf_files_override=hf_files_override,
                 allow_skip_gated=args.allow_skip_gated,
             )
             text = json.dumps(report, indent=2, ensure_ascii=False)
@@ -3593,6 +3858,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = build_prompt_pool(
             args.output_dir,
             tokenizer_name_or_path=args.tokenizer,
+            mixture=args.mixture,
             target_prompts=args.target_prompts,
             target_continuation_tokens=args.target_continuation_tokens,
             avg_continuation_tokens=args.avg_continuation_tokens,
@@ -3615,6 +3881,7 @@ def main(argv: list[str] | None = None) -> int:
             write_merged_jsonl=args.write_merged_jsonl,
         )
         summary = {
+            "mixture": manifest["mixture"],
             "output_dir": manifest.get("output_dir"),
             "manifest_path": manifest.get("manifest_path"),
             "target_prompts": manifest.get("target_prompts"),
@@ -3628,7 +3895,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         if args.log_level.upper() == "DEBUG":
-            logger.exception("Prompt pool build failed: %s", exc)
+            logger.exception("Prompt pool build failed")
         else:
             logger.error("Prompt pool build failed: %s", exc)
         return 1

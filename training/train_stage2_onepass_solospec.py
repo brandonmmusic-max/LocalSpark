@@ -38,26 +38,25 @@ from typing import Any, Literal
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
-
 from dsv41_core import (
+    DraftRoutingMode,
     DSV41Config,
     DSV41Model,
-    DraftRoutingMode,
+    ModelEMA,
     PrefixCache,
     ProcessMesh,
     SoloSpecCorpusDataset,
     build_engram_token_map,
     collate_solospec_batch,
-    cosine_warmup_lr,
+    compute_lr_multiplier,
     enable_compiled_hot_ops,
     load_dsv41_hf_checkpoint,
     make_length_bucketed_draws,
-    make_length_weighted_draws,
     save_torch_atomic,
     solospec_tv_ce,
     solospec_window_el_ce_loss,
 )
+from safetensors.torch import load_file, save_file
 
 LORA_TARGET_PRESETS: dict[str, set[str]] = {
     "full_mla": {"wq_a", "wq_b", "wkv", "wo_b"},
@@ -112,6 +111,11 @@ class Stage2TrainConfig:
     use_native_kernels: bool = True
     compile_ops: bool = False
     device: str | None = None
+    lr_schedule: Literal["cosine", "wsd"] = "cosine"
+    min_lr_ratio: float = 0.0
+    wsd_decay_steps: int = 0
+    wsd_decay_type: Literal["cosine", "linear", "sqrt"] = "cosine"
+    ema_decay: float = 0.0
 
     def effective_checkpoint_every(self) -> int:
         if self.checkpoint_every is not None:
@@ -362,14 +366,7 @@ def stage2_onepass_forward_step(
 # ---------------------------------------------------------------------------
 
 
-def save_stage2_checkpoint(
-    model: DSV41Model,
-    optimizer: torch.optim.Optimizer,
-    step: int,
-    cfg: Stage2TrainConfig,
-    ckpt_dir: Path,
-) -> None:
-    """Save unsharded FP32 PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) + optimizer."""
+def _export_stage2_weights(model: DSV41Model, cfg: Stage2TrainConfig, ckpt_dir: Path) -> None:
     mesh = model.mesh
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     targets = sorted(LORA_TARGET_PRESETS[cfg.lora_target_set])
@@ -405,6 +402,26 @@ def save_stage2_checkpoint(
             "inference_mode": True,
         }
         (ckpt_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg, indent=2), encoding="utf-8")
+
+
+def save_stage2_checkpoint(
+    model: DSV41Model,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    cfg: Stage2TrainConfig,
+    ckpt_dir: Path,
+    *,
+    ema: ModelEMA | None = None,
+) -> None:
+    """Keep resume weights at the root and export a separate unsharded EMA adapter."""
+    mesh = model.mesh
+    _export_stage2_weights(model, cfg, ckpt_dir)
+    if ema is not None:
+        with ema.apply_shadow():
+            _export_stage2_weights(model, cfg, ckpt_dir / "ema")
+        if mesh.is_dp_main:
+            save_torch_atomic(ema.state_dict(), ema.checkpoint_path(ckpt_dir, mesh.tp_rank))
+    if mesh.is_main:
         (ckpt_dir / "train_state.json").write_text(
             json.dumps(
                 {
@@ -449,8 +466,12 @@ def load_stage2_checkpoint(
     model: DSV41Model,
     optimizer: torch.optim.Optimizer,
     ckpt_dir: Path,
+    *,
+    ema: ModelEMA | None = None,
 ) -> int:
     load_stage2_adapter(model, ckpt_dir)
+    if ema is not None:
+        ema.restore(ckpt_dir, model.mesh.tp_rank)
     meta = json.loads((ckpt_dir / "train_state.json").read_text(encoding="utf-8"))
     step = int(meta["step"])
     opt_path = ckpt_dir / f"optimizer_tp{model.mesh.tp_rank}.pt"
@@ -511,9 +532,12 @@ def run_stage2_training(
         fused=(mesh.device.type == "cuda"),
     )
 
+    ema = None
+    if cfg.ema_decay > 0:
+        ema = ModelEMA(((n, p) for n, p in model.named_parameters() if p.requires_grad), cfg.ema_decay)
     start_step = 0
     if cfg.resume:
-        start_step = load_stage2_checkpoint(model, optimizer, Path(cfg.resume))
+        start_step = load_stage2_checkpoint(model, optimizer, Path(cfg.resume), ema=ema)
 
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -551,9 +575,13 @@ def run_stage2_training(
 
     for step in range(start_step, cfg.max_steps):
         t_step0 = time.perf_counter()
-        cur_lr = cfg.lr * cosine_warmup_lr(step, cfg.max_steps, cfg.warmup_steps, min_ratio=0.0)
+        lr_mult = compute_lr_multiplier(
+            step, cfg.max_steps, cfg.warmup_steps, schedule=cfg.lr_schedule, min_lr_ratio=cfg.min_lr_ratio,
+            decay_steps=cfg.wsd_decay_steps, decay_type=cfg.wsd_decay_type,
+        )
+        cur_lr = cfg.lr * lr_mult
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
         optimizer.zero_grad(set_to_none=True)
         local_units = 0.0
@@ -591,6 +619,8 @@ def run_stage2_training(
         mesh.sync_replicated_grads_tp(rep_params)
         grad_norm = mesh.clip_grad_norm_tp(all_params, rep_params, cfg.max_grad_norm)
         optimizer.step()
+        if ema is not None:
+            ema.update()
 
         vec = torch.tensor(
             [step_m["loss_sum"], step_m["el_sum"], step_m["tv_sum"], step_m["ce_sum"], step_m["anchor_sum"], step_m["acc_sum"]],
@@ -624,12 +654,12 @@ def run_stage2_training(
             print(json.dumps(row), flush=True)
 
         if ((step + 1) % cfg.save_steps == 0) or preempted["flag"]:
-            save_stage2_checkpoint(model, optimizer, step + 1, cfg, out_dir / f"checkpoint-{step + 1:06d}")
+            save_stage2_checkpoint(model, optimizer, step + 1, cfg, out_dir / f"checkpoint-{step + 1:06d}", ema=ema)
             if preempted["flag"]:
                 break
 
     final_dir = out_dir / "final"
-    save_stage2_checkpoint(model, optimizer, history[-1]["step"] if history else start_step, cfg, final_dir)
+    save_stage2_checkpoint(model, optimizer, history[-1]["step"] if history else start_step, cfg, final_dir, ema=ema)
     return {"final_dir": str(final_dir), "history": history, "trainable_params": sum(p.numel() for p in all_params)}
 
 
@@ -659,6 +689,11 @@ def parse_args(argv: list[str] | None = None) -> Stage2TrainConfig:
     ap.add_argument("--anchor-weight", type=float, default=0.1)
     ap.add_argument("--no-lora-on-anchor", action="store_true")
     ap.add_argument("--lr", type=float, default=1.0e-4)
+    ap.add_argument("--lr-schedule", choices=["cosine", "wsd"], default="cosine")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.0)
+    ap.add_argument("--wsd-decay-steps", type=int, default=0)
+    ap.add_argument("--wsd-decay-type", choices=["cosine", "linear", "sqrt"], default="cosine")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="Enable EMA and export weights under ema/ when positive.")
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--warmup-steps", type=int, default=100)
@@ -702,6 +737,11 @@ def parse_args(argv: list[str] | None = None) -> Stage2TrainConfig:
         anchor_weight=ns.anchor_weight,
         lora_on_anchor=not ns.no_lora_on_anchor,
         lr=ns.lr,
+        lr_schedule=ns.lr_schedule,
+        min_lr_ratio=ns.min_lr_ratio,
+        wsd_decay_steps=ns.wsd_decay_steps,
+        wsd_decay_type=ns.wsd_decay_type,
+        ema_decay=ns.ema_decay,
         weight_decay=ns.weight_decay,
         max_grad_norm=ns.max_grad_norm,
         warmup_steps=ns.warmup_steps,

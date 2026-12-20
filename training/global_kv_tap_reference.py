@@ -32,24 +32,27 @@ Run the built-in CPU self-test:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Mapping
+from typing import Any, Literal
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 __all__ = [
+    "DualContextDistillationConfig",
+    "DualContextDistillationStep",
+    "DualContextMetrics",
+    "GlobalKVTapBridge",
     "GlobalKVTapConfig",
     "RMSNorm",
-    "precompute_yarn_freqs_cis",
     "apply_rotary_emb_tail",
+    "compute_tap_health_telemetry",
+    "compute_tap_sink_anti_collapse_loss",
+    "mean_live_sink_mass",
+    "precompute_yarn_freqs_cis",
     "select_committed_global_kv",
-    "GlobalKVTapBridge",
-    "DualContextDistillationConfig",
-    "DualContextMetrics",
-    "DualContextDistillationStep",
 ]
 
 
@@ -116,12 +119,11 @@ class GlobalKVTapConfig:
             raise ValueError(
                 f"compressed_latent mode requires value_head_dim == head_dim ({self.head_dim}), got {v_dim}"
             )
-        if self.kv_mode == "gqa":
-            if self.num_kv_heads < 1 or self.num_heads % self.num_kv_heads != 0:
-                raise ValueError(
-                    f"gqa mode requires num_kv_heads >= 1 dividing num_heads ({self.num_heads}), "
-                    f"got num_kv_heads={self.num_kv_heads}"
-                )
+        if self.kv_mode == "gqa" and (self.num_kv_heads < 1 or self.num_heads % self.num_kv_heads != 0):
+            raise ValueError(
+                f"gqa mode requires num_kv_heads >= 1 dividing num_heads ({self.num_heads}), "
+                f"got num_kv_heads={self.num_kv_heads}"
+            )
         if self.rope_head_dim < 0 or self.rope_head_dim % 2 != 0:
             raise ValueError(f"rope_head_dim must be a non-negative even integer, got {self.rope_head_dim}")
         if self.rope_head_dim > self.head_dim:
@@ -327,6 +329,62 @@ def select_committed_global_kv(
     return gathered_k, gathered_v, valid
 
 
+def compute_tap_sink_anti_collapse_loss(
+    attn_sink: Tensor, *, target_low: float = 0.15, target_high: float = 0.85
+) -> Tensor:
+    """Penalize sink gates outside the target band, independently of donor availability."""
+    p = torch.sigmoid(attn_sink.float())
+    return (F.relu(target_low - p).square() + F.relu(p - target_high).square()).mean()
+
+
+@torch.no_grad()
+def mean_live_sink_mass(sink_probs: Tensor, live_q: Tensor) -> Tensor:
+    """Average [B, M, H] sink probabilities over active queries, or one if none are live."""
+    count = live_q.sum()
+    total = sink_probs.detach().mean(dim=-1).masked_fill(~live_q, 0.0).sum()
+    return torch.where(count > 0, total / count.clamp_min(1), 1.0)
+
+
+@torch.no_grad()
+def compute_tap_health_telemetry(
+    tap_mod: nn.Module,
+    *,
+    step: int | None = None,
+    last_sink_mass: float | None = None,
+    high_thresh: float = 0.95,
+    low_thresh: float = 0.05,
+) -> dict[str, Any]:
+    """Report projection and gate health, prioritizing projection warnings over sink warnings."""
+    norm = float(tap_mod.o_up.weight.float().norm())
+    logits = tap_mod.attn_sink.float().cpu()
+    p = torch.sigmoid(logits)
+    high = int((p > high_thresh).sum())
+    low = int((p < low_thresh).sum())
+    if norm > 10.0:
+        status = "warning_o_up_exploding"
+    elif step is not None and step >= 10 and norm < 1e-6:
+        status = "warning_o_up_stalled"
+    elif high:
+        status = "warning_sink_saturation"
+    elif low:
+        status = "warning_sink_starvation"
+    else:
+        status = "healthy"
+    if last_sink_mass is None:
+        last_sink_mass = getattr(tap_mod, "last_sink_mass", None)
+    return {
+        "tap_o_up_norm": norm,
+        "tap_attn_sink_sigmoid_mean": float(p.mean()),
+        "tap_attn_sink_sigmoid_min": float(p.min()),
+        "tap_attn_sink_sigmoid_max": float(p.max()),
+        "tap_attn_sink_std": float(logits.std(unbiased=False)),
+        "tap_saturated_high_heads": high,
+        "tap_saturated_low_heads": low,
+        "tap_mean_sink_mass": None if last_sink_mass is None else float(last_sink_mass),
+        "tap_health_status": status,
+    }
+
+
 class GlobalKVTapBridge(nn.Module):
     """Zero-initialized read-only low-rank global KV cross-attention bridge.
 
@@ -379,8 +437,14 @@ class GlobalKVTapBridge(nn.Module):
         )
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
 
+    @property
+    def last_sink_mass(self) -> float | None:
+        """Materialize the detached scalar only when telemetry is read."""
+        return None if self._last_sink_mass is None else float(self._last_sink_mass)
+
     def reset_parameters(self) -> None:
         """Initialize bridge weights with exact zero-init on `o_up` for 0-ULP step-0 parity."""
+        self._last_sink_mass: Tensor | None = None
         with torch.no_grad():
             nn.init.ones_(self.in_norm.weight)
             nn.init.normal_(self.q_down.weight, mean=0.0, std=0.02)
@@ -502,6 +566,7 @@ class GlobalKVTapBridge(nn.Module):
 
         k_len = int(k_sel_t.shape[1])
         if k_len == 0:
+            self._last_sink_mass = self.attn_sink.new_ones(())
             # Differentiable zero preserves autograd graph shape while adding zero contribution.
             return (x.sum() * 0.0) + torch.zeros_like(x)
 
@@ -523,17 +588,20 @@ class GlobalKVTapBridge(nn.Module):
         if self.config.kv_mode == "compressed_latent":
             kv_f = k_sel_t.float()  # [B, K_sel, head_dim]
             scores = torch.einsum("bmhd,bkd->bmhk", q.float(), kv_f) * self.softmax_scale
-            scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
-            probs = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :k_len]
-            attended = torch.einsum("bmhk,bkd->bmhd", probs, kv_f).to(work_dtype)
         else:
             assert v_sel_t is not None
             group_size = self.num_heads // self.num_kv_heads
             q_grouped = q.float().view(bsz, m_len, self.num_kv_heads, group_size, self.head_dim)
             scores = torch.einsum("bmngd,bknd->bmngk", q_grouped, k_sel_t.float()) * self.softmax_scale
             scores = scores.reshape(bsz, m_len, self.num_heads, k_len)
-            scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
-            probs = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :k_len]
+
+        scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
+        weights = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)
+        self._last_sink_mass = mean_live_sink_mass(weights[..., -1], live_q)
+        probs = weights[..., :k_len]
+        if self.config.kv_mode == "compressed_latent":
+            attended = torch.einsum("bmhk,bkd->bmhd", probs, kv_f).to(work_dtype)
+        else:
             probs_grouped = probs.view(bsz, m_len, self.num_kv_heads, group_size, k_len)
             attended = (
                 torch.einsum("bmngk,bknd->bmngd", probs_grouped, v_sel_t.float())
@@ -601,6 +669,9 @@ class DualContextDistillationConfig:
     max_grad_norm: float = 1.0
     short_context_weight: float = 0.5
     long_context_weight: float = 0.5
+    lambda_tap_sink_reg: float = 0.0
+    tap_sink_low: float = 0.15
+    tap_sink_high: float = 0.85
 
 
 @dataclass(frozen=True)
@@ -770,6 +841,8 @@ class DualContextDistillationStep:
         long_batch: Mapping[str, Tensor],
         trainable_params: list[nn.Parameter],
         optimizer: torch.optim.Optimizer,
+        *,
+        attn_sink: Tensor | None = None,
     ) -> DualContextMetrics:
         """Run one balanced dual-context (short + long) optimization step with gradient clipping.
 
@@ -779,8 +852,12 @@ class DualContextDistillationStep:
           - Optional `"conf_logit"`: `[W, L]`
         Each batch dict must contain `"targets"`, `"valid"`, and either `"teacher_logits"` or
         `("teacher_topk_ids", "teacher_topk_probs")`.
+        When `lambda_tap_sink_reg` is positive, pass the shared trainable `attn_sink` parameter
+        to regularize it once per update, after combining the two context losses.
         """
         cfg = self.config
+        if cfg.lambda_tap_sink_reg > 0.0 and attn_sink is None:
+            raise ValueError("attn_sink is required when lambda_tap_sink_reg is positive")
         optimizer.zero_grad(set_to_none=True)
 
         short_out = model_forward_fn(short_batch)
@@ -809,6 +886,10 @@ class DualContextDistillationStep:
 
         w_sum = max(cfg.short_context_weight + cfg.long_context_weight, 1e-9)
         total_loss = (cfg.short_context_weight * short_loss + cfg.long_context_weight * long_loss) / w_sum
+        if cfg.lambda_tap_sink_reg > 0.0:
+            total_loss = total_loss + cfg.lambda_tap_sink_reg * compute_tap_sink_anti_collapse_loss(
+                attn_sink, target_low=cfg.tap_sink_low, target_high=cfg.tap_sink_high
+            )
         total_loss.backward()
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm).item())

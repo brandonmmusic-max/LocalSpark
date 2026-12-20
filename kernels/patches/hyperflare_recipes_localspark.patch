@@ -9196,7 +9196,7 @@ diff --git a/hyperflare_recipes/recipes/deepseek41/dspark.py b/hyperflare_recipe
 index b2f1edb..39d5d07 100644
 --- a/hyperflare_recipes/recipes/deepseek41/dspark.py
 +++ b/hyperflare_recipes/recipes/deepseek41/dspark.py
-@@ -4,56 +4,2819 @@
+@@ -4,56 +4,2829 @@
  
  """Block drafts conditioned on accepted target states, with sequential Markov logits."""
  
@@ -11376,6 +11376,9 @@ index b2f1edb..39d5d07 100644
 +        starts: torch.Tensor,
 +        page_table: torch.Tensor,
 +        selected_indices: torch.Tensor,
++        runner=None,
++        steering_scale=None,
++        steering_delta=None,
 +    ) -> torch.Tensor:
 +        """Gather layer-20 global KV records at ``selected_indices`` and return ``[B*M, dim]`` delta."""
 +        batch, k_sel = int(selected_indices.shape[0]), int(selected_indices.shape[1])
@@ -11383,7 +11386,8 @@ index b2f1edb..39d5d07 100644
 +        if k_sel == 0 or batch == 0 or total_rows == 0:
 +            return torch.zeros_like(hidden)
 +        if (
-+            self._mla is not None
++            runner is None
++            and self._mla is not None
 +            and hidden.is_cuda
 +            and total_rows == self._mla_rows
 +            and k_sel == self._mla_k_sel
@@ -11425,6 +11429,12 @@ index b2f1edb..39d5d07 100644
 +                starts,
 +                page_size=self.page_size,
 +            )
++        if runner is not None:
++            x = hidden.view(batch, -1, hidden.size(-1))
++            return runner(
++                x, positions.view(batch, -1), kv, kv_valid=kv_valid.bool(),
++                steering_scale=steering_scale, steering_delta=steering_delta,
++            ).reshape_as(hidden)
 +        return self.forward_with_dequantized_kv(hidden, positions=positions, kv=kv, kv_valid=kv_valid)
 +
 +
@@ -12045,7 +12055,7 @@ index b2f1edb..39d5d07 100644
                  raise ValueError("draft logit_slice must be an integer (start, stop) pair")
              start, stop = logit_slice
              if not (0 <= start < stop <= block):
-@@ -66,17 +2829,248 @@ class PreparedDraft:
+@@ -66,17 +2839,248 @@ class PreparedDraft:
              head_local_out = scratch.local_logits[:head_rows]
              head_out = scratch.logits[:head_rows]
          else:
@@ -12296,13 +12306,14 @@ index b2f1edb..39d5d07 100644
          if backbone is None:
              self.window_metadata.functional()
          register_finalizer(session, self.release_outputs)
-@@ -84,25 +3078,149 @@ class PreparedDraft:
+@@ -84,25 +3088,156 @@ class PreparedDraft:
      def release_outputs(self):
          self.scratch = self.metadata = self.head_hidden = None
  
 -    def __call__(self, metadata):
 -        embedding = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
-+    def run_backbone(self, metadata, *, precomputed_embedding=None, global_kv_indices=None):
++    def run_backbone(self, metadata, *, precomputed_embedding=None, global_kv_indices=None,
++                     global_kv_tap=None, steering_scale=None, steering_delta=None):
 +        """Execute draft layers, optional global-KV tap, and final RMSNorm before the draft LM head.
 +
 +        Returns ``(head_hidden, head_input)`` where ``head_hidden`` is the pre-norm ``[B, M, H]``
@@ -12343,6 +12354,8 @@ index b2f1edb..39d5d07 100644
 +        batch = int(metadata.starts.numel())
          logit_slice = getattr(self, "logit_slice", None)
 +        tap = getattr(self, "global_kv_tap", None)
++        if global_kv_tap is not None and tap is None:
++            raise ValueError("a tap override requires a prepared donor KV cache")
 +        eps = float(self.weights.config.text["rms_norm_eps"])
 +        draft_norm_w = self.weights.draft.norm
 +
@@ -12371,7 +12384,7 @@ index b2f1edb..39d5d07 100644
 +                    if global_kv_indices is not None
 +                    else int(idx_state.indices.shape[1])
 +                )
-+                if residual.is_cuda and tap._can_use_fused_draft_tail(int(residual.shape[0]), k_sel):
++                if global_kv_tap is None and residual.is_cuda and tap._can_use_fused_draft_tail(int(residual.shape[0]), k_sel):
 +                    head_input, hidden = tap.forward_fused_draft_tail(
 +                        residual,
 +                        next_mix,
@@ -12392,6 +12405,7 @@ index b2f1edb..39d5d07 100644
 +                    starts=metadata.starts,
 +                    page_table=metadata.page_table,
 +                    selected_indices=kv_idx,
++                    runner=global_kv_tap, steering_scale=steering_scale, steering_delta=steering_delta,
 +                )
 +                hidden = _fast_rmsnorm_cuda(head_input, draft_norm_w, eps) if head_input.is_cuda else None
 +                if hidden is None:
@@ -12428,6 +12442,7 @@ index b2f1edb..39d5d07 100644
 +                    starts=metadata.starts,
 +                    page_table=metadata.page_table,
 +                    selected_indices=kv_idx,
++                    runner=global_kv_tap, steering_scale=steering_scale, steering_delta=steering_delta,
 +                )
 +            head_hidden = head_input.view(batch, -1, head_input.shape[-1])
 +        else:
@@ -12448,11 +12463,13 @@ index b2f1edb..39d5d07 100644
 +        """Project normalized draft hidden states through the draft LM head."""
 +        return self.head(head_input)
 +
-+    def __call__(self, metadata, *, precomputed_embedding=None, global_kv_indices=None):
++    def __call__(self, metadata, *, precomputed_embedding=None, global_kv_indices=None,
++                 global_kv_tap=None, steering_scale=None, steering_delta=None):
 +        head_hidden, head_input = self.run_backbone(
 +            metadata,
 +            precomputed_embedding=precomputed_embedding,
 +            global_kv_indices=global_kv_indices,
++            global_kv_tap=global_kv_tap, steering_scale=steering_scale, steering_delta=steering_delta,
 +        )
 +        batch = int(metadata.starts.numel())
 +        features = {

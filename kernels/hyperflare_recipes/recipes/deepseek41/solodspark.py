@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import triton
@@ -28,6 +29,7 @@ from hyperflare_recipes.components.litetree_solodspark import (
     PreparedVPMarkovShortlists,
     PreparedVPTreeVerifier,
     TreeVerificationResult,
+    apply_suffix_trie_shortlist_graft,
     build_best_first_trees_batched,
     build_markov_coupled_shortlists,
     compute_tree_depth_survival_confidence,
@@ -39,6 +41,7 @@ from hyperflare_recipes.components.litetree_solodspark import (
     truncate_draft_trees_batched,
 )
 from hyperflare_recipes.recipes.deepseek41.dspark import PreparedGlobalKVIndexBroadcast
+from hyperflare_recipes.recipes.deepseek41.solodspark_tap_runtime import resolve_global_kv_tap_runner
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.prediction_carry import (
     DEFAULT_CARRY_TOPK,
@@ -652,6 +655,13 @@ class SoloDSparkTreeRound:
         tree_broadcast: PreparedTreeBroadcast | None = None,
         global_kv_index_broadcast: PreparedGlobalKVIndexBroadcast | None = None,
         async_early_engram: bool = False,
+        use_fused_global_kv_tap: bool = False,
+        global_kv_tap: Any = None,
+        steering_scale: float | torch.Tensor | None = None,
+        enable_suffix_drafter: bool = False,
+        suffix_drafter: Any = None,
+        suffix_boost_logprob: float = 2.5,
+        suffix_min_match_len: int = 3,
     ) -> None:
         if not 1 <= batch <= SOLODSPARK_MAX_TREE_BATCH:
             raise ValueError(f"SoloDSparkTreeRound supports B in [1, {SOLODSPARK_MAX_TREE_BATCH}], got {batch}")
@@ -668,6 +678,16 @@ class SoloDSparkTreeRound:
         self.litetree = litetree
         self.carry = carry
         self.carry_enabled = resolved_carry_enabled
+        self.use_fused_global_kv_tap = use_fused_global_kv_tap
+        self.global_kv_tap = (
+            resolve_global_kv_tap_runner(global_kv_tap, use_fused=True)
+            if use_fused_global_kv_tap and global_kv_tap is not None else None
+        )
+        self.steering_scale = steering_scale
+        self.enable_suffix_drafter = enable_suffix_drafter
+        self.suffix_drafter = suffix_drafter
+        self.suffix_boost_logprob = suffix_boost_logprob
+        self.suffix_min_match_len = suffix_min_match_len
         self.embed_weight = embed_weight
         self.batch = int(batch)
         self.max_tree_budget = int(max_tree_budget)
@@ -782,6 +802,9 @@ class SoloDSparkTreeRound:
         fixed_budget: int | None = None,
         pool=None,
         global_kv_indices: torch.Tensor | None = None,
+        recent_context_tokens: Sequence[Sequence[int]] | None = None,
+        steering_scale: float | torch.Tensor | None = None,
+        steering_delta: torch.Tensor | None = None,
     ) -> tuple[DraftTreeBatch, TreeVerificationResult]:
         """Execute one complete SoloDSpark tree round end-to-end on device."""
         device = starts.device
@@ -804,6 +827,13 @@ class SoloDSparkTreeRound:
             draft_kw["precomputed_embedding"] = blended_emb
         if global_kv_indices is not None:
             draft_kw["global_kv_indices"] = global_kv_indices
+        if self.use_fused_global_kv_tap and self.global_kv_tap is not None:
+            draft_kw["global_kv_tap"] = self.global_kv_tap
+            scale = self.steering_scale if steering_scale is None else steering_scale
+            if scale is not None:
+                draft_kw["steering_scale"] = scale
+            if steering_delta is not None:
+                draft_kw["steering_delta"] = steering_delta
 
         root_state = None
         mk_d0_local = None
@@ -857,7 +887,8 @@ class SoloDSparkTreeRound:
 
         # Stage 3: Pipelined vocabulary-parallel Markov shortlists overlapped with LiteTree + fused Hedge.
         draft_logits_d = draft_logits_3d[:, :draft_depth, :]
-        if self.pipelined_scorer is not None:
+        graft = self.enable_suffix_drafter and self.suffix_drafter is not None and recent_context_tokens is not None
+        if self.pipelined_scorer is not None and not graft:
             top_lp, top_ids, unhedged_scores, _, hedged_scores = self.pipelined_scorer(
                 draft_logits_d,
                 pending_tokens,
@@ -873,7 +904,12 @@ class SoloDSparkTreeRound:
             )
             lattice_scores = unhedged_scores if hedged_scores is None else hedged_scores
         else:
-            if self._markov_root_fn is not None:
+            if self.vp_shortlist is not None:
+                # Separate global top-K from scoring so the lattice sees the grafted IDs.
+                top_lp, top_ids = self.vp_shortlist(
+                    draft_logits_d, pending_tokens, temperatures=temperatures, precomputed_markov_d0=mk_d0_local
+                )
+            elif self._markov_root_fn is not None:
                 top_lp, top_ids = build_markov_coupled_shortlists(
                     draft_logits_d,
                     pending_tokens,
@@ -893,6 +929,12 @@ class SoloDSparkTreeRound:
                 top_lp = (top_vals - lse).contiguous()
                 top_ids = top_ids.to(torch.int64).contiguous()
 
+            if graft:
+                top_lp, top_ids = apply_suffix_trie_shortlist_graft(
+                    top_lp, top_ids, suffix_drafter=self.suffix_drafter, slot_ids=slots,
+                    recent_tokens=recent_context_tokens, boost_logprob=self.suffix_boost_logprob,
+                    min_match_len=self.suffix_min_match_len,
+                )
             if self.hedge_weight > 0.0 and top_ids.is_cuda:
                 unhedged_scores, _, lattice_scores = self.litetree.score_with_hedge(
                     pending_tokens,
@@ -1483,8 +1525,24 @@ class PreparedSoloDSparkHeliosRound:
         shared_markov_root=None,
         shared_markov_mix=None,
         shared_vp_shortlist_gather=None,
+        use_fused_global_kv_tap: bool = False,
+        global_kv_tap: Any = None,
+        steering_scale: float | torch.Tensor | None = None,
+        enable_suffix_drafter: bool = False,
+        suffix_drafter: Any = None,
+        suffix_boost_logprob: float = 2.5,
+        suffix_min_match_len: int = 3,
     ) -> None:
         self.owner = owner
+        self._draft_options = {
+            "use_fused_global_kv_tap": use_fused_global_kv_tap,
+            "global_kv_tap": global_kv_tap,
+            "steering_scale": steering_scale,
+            "enable_suffix_drafter": enable_suffix_drafter,
+            "suffix_drafter": suffix_drafter,
+            "suffix_boost_logprob": suffix_boost_logprob,
+            "suffix_min_match_len": suffix_min_match_len,
+        }
         self.batch = int(batch)
         self.max_tree_budget = int(max_tree_budget)
         self.min_tree_budget = int(min(min_tree_budget, max_tree_budget))
@@ -1932,6 +1990,7 @@ class PreparedSoloDSparkHeliosRound:
             tree_broadcast=tree_broadcast,
             global_kv_index_broadcast=global_kv_index_broadcast,
             async_early_engram=async_early_engram,
+            **self._draft_options,
         )
 
     def _publish_confidence(self, tree: DraftTreeBatch, active: torch.Tensor) -> None:
@@ -1944,7 +2003,7 @@ class PreparedSoloDSparkHeliosRound:
             max_tree_budget=self.max_tree_budget,
         )
 
-    def __call__(self):
+    def __call__(self, *, recent_context_tokens=None, steering_scale=None, steering_delta=None):
         if self.round is None:
             raise RuntimeError("PreparedSoloDSparkHeliosRound.prepare() must run before invocation")
         o = self.owner
@@ -2025,6 +2084,9 @@ class PreparedSoloDSparkHeliosRound:
             token_limits=token_limits,
             fixed_budget=w if not self.use_cost_optimal_sizing else None,
             pool=o.pool,
+            recent_context_tokens=recent_context_tokens,
+            steering_scale=steering_scale,
+            steering_delta=steering_delta,
         )
         return None
 

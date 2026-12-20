@@ -30,6 +30,7 @@ from .markov_sampling import RowScaledFP8MarkovWeight
 from .prediction_carry import DEFAULT_CARRY_TOPK, DSPARK_NOISE_TOKEN_ID, extract_topk_carry_from_logits
 from .shortlist_topk import _ord_u32_to_f32_u32, f32_u32_to_ord
 from .speculation import SpeculativeAcceptance
+from .suffix_trie_drafter import apply_suffix_trie_shortlist_graft
 
 NONE_FLOOR = 1e-6
 _VP_SUMMARY_WORDS = 32
@@ -8021,6 +8022,7 @@ __all__ = [
     "TreeVerificationResult",
     "make_markov_logits_fn",
     "build_markov_coupled_shortlists",
+    "apply_suffix_trie_shortlist_graft",
     "PreparedVPMarkovShortlists",
     "PreparedPipelinedShortlistLiteTree",
     "run_shortlists_and_score_pipelined",

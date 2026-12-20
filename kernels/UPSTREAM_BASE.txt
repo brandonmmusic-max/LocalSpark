@@ -2,3 +2,9 @@
 flashinfer:         https://github.com/local-inference-lab/flashinfer @ 9c1dd0ac88f26a2f74b3438ecb57a5540439ac6f
 hyperflare-recipes: https://github.com/local-inference-lab/hyperflare-recipes @ 58c86ad8f931b2b603a00323cc8a009b7f67c981
 solospec-reference: https://github.com/NVlabs/SoloSpec @ 054ba23889a14c2757ccd1f12d75d0833759fdb0
+
+# Hyperflare v0.7.7 verified serving stack (README.md, not patch application bases)
+hyperflare-inference: https://github.com/NVIDIA/hyperflare-inference @ e6ec8ebc + c8566a6c (occupancy guard)
+hyperflare-recipes:   https://github.com/local-inference-lab/hyperflare-recipes @ 62f71150
+flashinfer:            https://github.com/local-inference-lab/flashinfer @ b0e67f2f8 + b617513ae (TP-consensus autotune persistence)
+solospec-reference:    https://github.com/NVlabs/SoloSpec @ 054ba23889a14c2757ccd1f12d75d0833759fdb0

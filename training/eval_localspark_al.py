@@ -3,7 +3,7 @@
 
 Runs via `torchrun --standalone --nproc_per_node=<2 or 4> eval_localspark_al.py` (`TP2` or `TP4`,
 plus `DP x TP` when `world_size > tp_size`, and single-process CPU/GPU for synthetic tests) over
-held-out prompts (e.g. `/data/dsv41-solospec/prompts/eval_210.jsonl`) with the frozen
+held-out prompts (e.g. `eval_210.jsonl`) with the frozen
 `DeepSeek-V4.1-Flash-1214` backbone (`dsv41_core.py` + `encoding/encoding.py`).
 
 Supported `--mode` options:
@@ -29,14 +29,16 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import os
-import re
 import sys
 import time
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -48,14 +50,14 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+import litetree_and_hedge as lh
 from dsv41_core import (
-    DSV41Block,
+    _SHARD_DIM_MAP,
     DSV41Config,
     DSV41Model,
     ProcessMesh,
     _normalize_hf_key,
     _resolve_target_param_or_buffer,
-    _SHARD_DIM_MAP,
     apply_rotary_emb_outplace,
     dense_masked_attn_with_sink,
     load_dsv41_hf_checkpoint,
@@ -69,7 +71,6 @@ from fp4_fp8_frozen_autograd import (
     set_module_lora_enabled,
     tp_copy_to_region,
 )
-import litetree_and_hedge as lh
 from train_litetree_hybrid import (
     TREEHEAD_TO_HYPERFLARE_MAP,
     TreeHead,
@@ -173,7 +174,7 @@ def _build_engram_token_map(model_dir: Path, cfg: DSV41Config) -> list[int] | No
         if len(token_map) == cfg.vocab_size and comp_vocab == cfg.engram_compressed_vocab_size:
             return token_map
     except Exception:
-        return None
+        logging.getLogger(__name__).debug("Optional Engram token map unavailable", exc_info=True)
     return None
 
 
@@ -346,7 +347,6 @@ def load_mtp_merged_into_model(model: DSV41Model, mtp_merged_path: str | Path) -
     st_path = _resolve_mtp_merged_path(mtp_merged_path)
     tp_rank = model.mesh.tp_rank
     tp_size = model.mesh.tp_size
-    mtp_n_experts = model.cfg.dspark_n_routed_experts or model.cfg.n_routed_experts
 
     params_map: dict[str, torch.Tensor] = dict(model.named_parameters())
     buffers_map: dict[str, torch.Tensor] = dict(model.named_buffers())
@@ -980,7 +980,7 @@ class IncrementalCacheState:
     def seq_len(self) -> int:
         return len(self.committed_tokens)
 
-    def clone(self) -> "IncrementalCacheState":
+    def clone(self) -> IncrementalCacheState:
         return IncrementalCacheState(
             committed_tokens=list(self.committed_tokens),
             window_kv={k: v.clone() for k, v in self.window_kv.items()},
@@ -1243,7 +1243,7 @@ class IncrementalDSV41Runner:
         h = packed_emb.unsqueeze(2).repeat(1, 1, model.hc_mult, 1)
         pre_mix = make_identity_pre_mix(1, m_len, model.hc_mult, dev)
 
-        engram_hashes, engram_mask = self._compute_tree_engram_hashes(
+        engram_hashes, _ = self._compute_tree_engram_hashes(
             state.committed_tokens,
             tokens,
             parents,
@@ -1838,6 +1838,8 @@ def _run_stock_dspark_episode(
     generated: list[int] = []
     rounds = 0
     committed_total = 0
+    accepted_len_hist: Counter[str] = Counter()
+    total_drafted_tokens = 0
 
     while len(generated) < max_new_tokens:
         if root_tok == eos_id:
@@ -1974,6 +1976,8 @@ def _run_stock_dspark_episode(
         runner.commit_accepted_path(state, trace, accepted_nodes)
         rounds += 1
         committed_total += len(comm_toks)
+        accepted_len_hist[str(len(comm_toks))] += 1
+        total_drafted_tokens += len(trace.tree_tokens) - 1  # Exclude the pending root.
         generated.extend(comm_toks)
         root_tok = bonus
         if hit_eos or len(generated) >= max_new_tokens:
@@ -1983,6 +1987,8 @@ def _run_stock_dspark_episode(
     res: dict[str, Any] = {
         "rounds": rounds,
         "committed_tokens": committed_total,
+        "accepted_len_hist": dict(accepted_len_hist),
+        "total_drafted_tokens": total_drafted_tokens,
         "generated_len": len(generated),
         "total_cost_ms": rounds * cost_ms,
     }
@@ -2036,8 +2042,7 @@ def _run_stage1_localspark_episode(
     if block_len > 0:
         draft_block_len = int(block_len)
         lt_depth = int(tree_head.depth) if tree_head is not None else min(max(v_max - 1, 1), draft_block_len)
-        if draft_block_len < lt_depth:
-            draft_block_len = lt_depth
+        draft_block_len = max(draft_block_len, lt_depth)
     else:
         lt_depth = int(tree_head.depth) if tree_head is not None else max(v_max - 1, 1)
         draft_block_len = max(lt_depth, v_max)
@@ -2059,6 +2064,8 @@ def _run_stage1_localspark_episode(
     generated: list[int] = []
     rounds = 0
     committed_total = 0
+    accepted_len_hist: Counter[str] = Counter()
+    total_drafted_tokens = 0
     total_cost_ms = 0.0
     v_hist: dict[int, int] = {int(v): 0 for v in (dynamic_widths if fixed_v is None else (fixed_v,))}
     conf_sum = 0.0
@@ -2249,6 +2256,8 @@ def _run_stage1_localspark_episode(
         runner.commit_accepted_path(state, trace, accepted_nodes)
         rounds += 1
         committed_total += len(comm_toks)
+        accepted_len_hist[str(len(comm_toks))] += 1
+        total_drafted_tokens += len(trace.tree_tokens) - 1  # Exclude the pending root.
         total_cost_ms += float(cost_ms_map[v_chosen])
         v_hist[v_chosen] = v_hist.get(v_chosen, 0) + 1
         generated.extend(comm_toks)
@@ -2259,6 +2268,8 @@ def _run_stage1_localspark_episode(
     res = {
         "rounds": rounds,
         "committed_tokens": committed_total,
+        "accepted_len_hist": dict(accepted_len_hist),
+        "total_drafted_tokens": total_drafted_tokens,
         "generated_len": len(generated),
         "total_cost_ms": total_cost_ms,
         "v_hist": {str(k): int(v) for k, v in sorted(v_hist.items())},
@@ -2340,6 +2351,8 @@ def _run_stage2a_onepass_episode(
     generated: list[int] = []
     rounds = 0
     committed_total = 0
+    accepted_len_hist: Counter[str] = Counter()
+    total_drafted_tokens = 0
     refresh_rounds = 0
 
     while len(generated) < max_new_tokens:
@@ -2528,6 +2541,8 @@ def _run_stage2a_onepass_episode(
         runner.commit_accepted_path(state, trace, accepted_nodes)
         rounds += 1
         committed_total += len(comm_toks)
+        accepted_len_hist[str(len(comm_toks))] += 1
+        total_drafted_tokens += len(trace.tree_tokens) - 1  # Exclude the pending root.
         generated.extend(comm_toks)
         root_tok = bonus
         pending_tree_toks = next_toks
@@ -2539,6 +2554,8 @@ def _run_stage2a_onepass_episode(
     res = {
         "rounds": rounds,
         "committed_tokens": committed_total,
+        "accepted_len_hist": dict(accepted_len_hist),
+        "total_drafted_tokens": total_drafted_tokens,
         "generated_len": len(generated),
         "refresh_rounds": refresh_rounds,
     }
@@ -2550,6 +2567,64 @@ def _run_stage2a_onepass_episode(
 # ---------------------------------------------------------------------------
 # Metric Aggregation, DP Gather, JSON Schema, and Side-by-Side Summary Table
 # ---------------------------------------------------------------------------
+
+
+def compute_depth_survival(
+    accepted_len_hist: Mapping[str | int, int], max_depth: int | None = None
+) -> dict[int, float]:
+    """Fraction of rounds accepting at least d drafts, excluding the guaranteed root."""
+    counts: Counter[int] = Counter()
+    for key, count in accepted_len_hist.items():
+        length = int(key)
+        if length < 1 or count < 0:
+            raise ValueError("Committed lengths must be positive and round counts non-negative")
+        counts[length] += count
+    rounds = sum(counts.values())
+    if not rounds:
+        return {}
+    if max_depth is None:
+        max_depth = max(counts) - 1
+    surviving = rounds
+    survival = {}
+    for depth in range(1, max_depth + 1):
+        surviving -= counts[depth]
+        survival[depth] = surviving / rounds
+    return survival
+
+
+def compute_token_efficiency_metrics(
+    total_rounds: int, total_committed: int, total_drafted: int
+) -> dict[str, float]:
+    """Measure useful work per verified target slot, counting one root per round."""
+    accepted = max(total_committed - total_rounds, 0)
+    return {
+        "accepted_draft_tokens": accepted,
+        "mean_draft_width": total_drafted / max(total_rounds, 1),
+        "raw_draft_acceptance_rate": accepted / total_drafted if total_drafted > 0 else 0.0,
+        "token_efficiency": total_committed / max(total_rounds + total_drafted, 1),
+        "wasted_draft_tokens_per_round": max(total_drafted - accepted, 0) / max(total_rounds, 1),
+    }
+
+
+def _round_diagnostics(
+    records: list[dict[str, Any]], rounds: int, committed: int, min_depth: int = 1
+) -> dict[str, Any]:
+    """Do not mix partial diagnostic counts with full denominators from legacy records."""
+    result: dict[str, Any] = {}
+    if records and all("accepted_len_hist" in r for r in records):
+        hist: Counter[int] = Counter()
+        for record in records:
+            for length, count in record["accepted_len_hist"].items():
+                hist[int(length)] += count
+        result["accepted_len_hist"] = {str(k): hist[k] for k in sorted(hist)}
+        survival = compute_depth_survival(hist, max(min_depth, max(hist, default=1) - 1))
+        result["survival_by_depth"] = {str(d): round(p, 4) for d, p in survival.items()}
+    if records and all("total_drafted_tokens" in r for r in records):
+        drafted = sum(int(r["total_drafted_tokens"]) for r in records)
+        result["total_drafted_tokens"] = drafted
+        metrics = compute_token_efficiency_metrics(rounds, committed, drafted)
+        result.update({key: round(value, 4) for key, value in metrics.items()})
+    return result
 
 
 def _aggregate_variant_records(
@@ -2565,6 +2640,8 @@ def _aggregate_variant_records(
     total_committed = sum(int(r["committed_tokens"]) for r in records)
     total_gen = sum(int(r["generated_len"]) for r in records)
     pooled_tau = total_committed / max(total_rounds, 1)
+    pooled_diagnostics = _round_diagnostics(records, total_rounds, total_committed)
+    depth = len(pooled_diagnostics.get("survival_by_depth", {}))
 
     by_src_raw: dict[str, list[dict[str, Any]]] = {}
     for r in records:
@@ -2584,13 +2661,19 @@ def _aggregate_variant_records(
             "total_rounds": s_rounds,
             "total_committed_tokens": s_comm,
             "tau": round(s_tau, 4) if s_tau is not None else None,
+            **_round_diagnostics(s_recs, s_rounds, s_comm, max(depth, 1)),
         }
+        if s_tau is not None:
+            entry["tau_delta_vs_pooled"] = round(s_tau - pooled_tau, 4)
         if s_rounds > 0 and "total_cost_ms" in s_recs[0]:
             s_cost = sum(float(r["total_cost_ms"]) for r in s_recs)
             entry["mean_cost_ms"] = round(s_cost / s_rounds, 4)
             entry["projected_sm120_tp4_tps"] = round(1000.0 * s_comm / max(s_cost, 1e-9), 2)
+        elif s_tau is not None and fixed_cost_ms is not None:
+            entry["projected_sm120_tp4_tps"] = round(1000.0 * s_tau / fixed_cost_ms, 2)
         elif s_tau is not None and cost_ms_range is not None:
             lo_ms, hi_ms = cost_ms_range
+            entry["projected_sm120_tp4_tps"] = round(1000.0 * s_tau / (0.5 * (lo_ms + hi_ms)), 2)
             entry["projected_sm120_tp4_tps_low"] = round(1000.0 * s_tau / hi_ms, 2)
             entry["projected_sm120_tp4_tps_high"] = round(1000.0 * s_tau / lo_ms, 2)
         per_source[src] = entry
@@ -2604,6 +2687,7 @@ def _aggregate_variant_records(
         "total_generated_tokens": total_gen,
         "pooled_tau": round(pooled_tau, 4),
         "per_source": per_source,
+        **pooled_diagnostics,
     }
 
     if records and "total_cost_ms" in records[0]:
@@ -2641,14 +2725,75 @@ def _aggregate_variant_records(
     return out
 
 
-def format_summary_table(report: dict[str, Any]) -> str:
+def _metric_deltas(candidate: Mapping[str, Any], baseline: Mapping[str, Any], tau_key: str) -> dict[str, Any]:
+    def delta(value: float | None, base: float | None) -> float | None:
+        return round(value - base, 4) if value is not None and base is not None else None
+
+    def first_depth(row: Mapping[str, Any]) -> float | None:
+        survival = row.get("survival_by_depth", {})
+        return survival.get("1", survival.get(1))
+
+    result = {"delta_s_vr_1": delta(first_depth(candidate), first_depth(baseline))}
+    for name, key in (
+        ("tau", tau_key),
+        ("tps", "projected_sm120_tp4_tps"),
+        ("raw_acc", "raw_draft_acceptance_rate"),
+        ("token_efficiency", "token_efficiency"),
+    ):
+        value, base = candidate.get(key), baseline.get(key)
+        result[f"delta_{name}"] = delta(value, base)
+        if name in ("tau", "tps"):
+            result[f"delta_{name}_pct"] = round(100 * (value - base) / base, 4) if value is not None and base else None
+    return result
+
+
+def compare_variant_reports(candidate: Mapping[str, Any], baseline: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare aggregate rows, counting only shared domains with measurable tau."""
+    result = _metric_deltas(candidate, baseline, "pooled_tau")
+    domains = {}
+    wins = losses = ties = 0
+    for src, row in candidate.get("per_source", {}).items():
+        base = baseline.get("per_source", {}).get(src)
+        if base is None or row.get("tau") is None or base.get("tau") is None:
+            continue
+        domains[src] = _metric_deltas(row, base, "tau")
+        if row["tau"] > base["tau"]:
+            wins += 1
+        elif row["tau"] < base["tau"]:
+            losses += 1
+        else:
+            ties += 1
+    return {
+        **result,
+        "per_source": domains,
+        "domain_wins_tau": wins,
+        "domain_losses_tau": losses,
+        "domain_ties_tau": ties,
+    }
+
+
+def _ascii_table(headers: list[str], rows: list[list[str]]) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+
+    def render(row: list[str]) -> str:
+        cells = [cell.rjust(widths[i]) if i else cell.ljust(widths[i]) for i, cell in enumerate(row)]
+        return "| " + " | ".join(cells) + " |"
+
+    return "\n".join([sep, render(headers), sep, *map(render, rows), sep])
+
+
+def format_summary_table(report: Mapping[str, Any]) -> str:
     """Render a crisp side-by-side ASCII summary table for stdout."""
     variants = report["variants"]
     sources_present = [
         s for s in CANONICAL_SOURCES if any(s in v["per_source"] for v in variants.values())
     ]
     extra_sources = sorted(
-        {s for v in variants.values() for s in v["per_source"].keys()} - set(CANONICAL_SOURCES)
+        {s for v in variants.values() for s in v["per_source"]} - set(CANONICAL_SOURCES)
     )
     cols = sources_present + extra_sources
 
@@ -2671,20 +2816,13 @@ def format_summary_table(report: dict[str, Any]) -> str:
         row.extend([ms_str, tps_str])
         rows.append(row)
 
-    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
-    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
     lines = [
-        f"LocalSpark Held-Out AL Evaluation (mode={report['mode']}, T={report['temperature']}, "
-        f"top_p={report['top_p']}, prompts={report['num_prompts']}, max_new={report['max_new_tokens']})",
-        sep,
-        "| " + " | ".join(h.ljust(widths[i]) if i == 0 else h.rjust(widths[i]) for i, h in enumerate(headers)) + " |",
-        sep,
+        (
+            f"LocalSpark Held-Out AL Evaluation (mode={report['mode']}, T={report['temperature']}, "
+            f"top_p={report['top_p']}, prompts={report['num_prompts']}, max_new={report['max_new_tokens']})"
+        ),
+        _ascii_table(headers, rows),
     ]
-    for r in rows:
-        lines.append(
-            "| " + " | ".join(r[i].ljust(widths[i]) if i == 0 else r[i].rjust(widths[i]) for i in range(len(headers))) + " |"
-        )
-    lines.append(sep)
 
     # Append exact V* histogram summary when present.
     for name, v in variants.items():
@@ -2695,6 +2833,51 @@ def format_summary_table(report: dict[str, Any]) -> str:
             ]
             lines.append(f"Dynamic V* histogram [{name}]: " + " | ".join(hist_parts))
     return "\n".join(lines)
+
+
+def format_diagnostics_report(report: Mapping[str, Any], *, baseline_variant: str | None = None) -> str:
+    """Render the summary, optional survival and efficiency metrics, and domain comparisons."""
+    variants = report["variants"]
+    baseline = variants[baseline_variant] if baseline_variant is not None else None
+    sections = [format_summary_table(report)]
+
+    def number(value: float | None, signed: bool = False) -> str:
+        if value is None:
+            return "-"
+        return f"{value:+.4f}" if signed else f"{value:.4f}"
+
+    depths = sorted({int(d) for v in variants.values() for d in v.get("survival_by_depth", {})})
+    metrics = {
+        "mean_draft_width": "Draft/rd",
+        "raw_draft_acceptance_rate": "Raw acc",
+        "token_efficiency": "Tokens/slot",
+        "wasted_draft_tokens_per_round": "Waste/rd",
+    }
+    keys = [key for key in metrics if any(key in v for v in variants.values())]
+    if depths or keys:
+        headers = ["Variant", *(f"S_vr({d})" for d in depths), *(metrics[k] for k in keys)]
+        rows = []
+        for name, v in variants.items():
+            survival = v.get("survival_by_depth", {})
+            row = [name, *(number(survival.get(str(d), survival.get(d))) for d in depths)]
+            row.extend(number(v.get(k)) for k in keys)
+            rows.append(row)
+        sections.extend(["Depth survival and token efficiency", _ascii_table(headers, rows)])
+
+    headers = ["Variant", "Domain", "Rounds", "tau", "vs pooled"]
+    if baseline is not None:
+        headers.append(f"delta tau vs {baseline_variant}")
+    rows = []
+    for name, v in variants.items():
+        deltas = compare_variant_reports(v, baseline)["per_source"] if baseline is not None else {}
+        for src, entry in v["per_source"].items():
+            row = [name, src, str(entry["total_rounds"]), number(entry["tau"]), number(entry.get("tau_delta_vs_pooled"), True)]
+            if baseline is not None:
+                row.append(number(deltas.get(src, {}).get("delta_tau"), True) if name != baseline_variant else "-")
+            rows.append(row)
+    if rows:
+        sections.extend(["Per-domain acceptance length", _ascii_table(headers, rows)])
+    return "\n\n".join(sections)
 
 
 # ---------------------------------------------------------------------------
@@ -3016,8 +3199,8 @@ def run_evaluation(
         for part in all_dp:
             for k, recs in part.items():
                 merged.setdefault(k, []).extend(recs)
-        for k in merged:
-            merged[k].sort(key=lambda r: int(r["prompt_index"]))
+        for recs in merged.values():
+            recs.sort(key=lambda r: int(r["prompt_index"]))
         gathered_records = merged
 
     variants_summary: dict[str, Any] = {}
@@ -3057,7 +3240,7 @@ def run_evaluation(
         report["per_prompt_records"] = gathered_records
 
     if mesh.is_main:
-        table = format_summary_table(report)
+        table = format_diagnostics_report(report)
         print("\n" + table + "\n", flush=True)
         if ecfg.output_json:
             out_p = Path(ecfg.output_json)
@@ -3087,7 +3270,7 @@ def parse_args(argv: list[str] | None = None) -> EvalConfig:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["stock_dspark", "stage1_localspark", "stage2a_onepass"], required=True)
     ap.add_argument("--model-dir", required=True, help="Frozen DeepSeek-V4.1-Flash-1214 checkpoint directory.")
-    ap.add_argument("--prompts", default="/data/dsv41-solospec/prompts/eval_210.jsonl")
+    ap.add_argument("--prompts", default=EvalConfig.prompts_path)
     ap.add_argument("--output-json", default=None, help="Destination path for structured JSON report.")
     ap.add_argument("--tp-size", type=int, default=0, help="Tensor-parallel size (0 = auto WORLD_SIZE).")
     ap.add_argument("--max-prompts", type=int, default=0, help="Cap number of prompts (0 = all).")

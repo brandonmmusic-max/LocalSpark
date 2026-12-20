@@ -27,23 +27,22 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
-import sys
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 try:
     import triton
     import triton.language as tl
 
     _TRITON_AVAILABLE = True
-except Exception:
+except (ImportError, OSError):
     triton = None  # type: ignore
     tl = None  # type: ignore
     _TRITON_AVAILABLE = False
@@ -815,7 +814,7 @@ if _TRITON_AVAILABLE:
         g = tl.load(dcomb_ptr + row * 16 + flat16).to(tl.float32)
         n_steps: tl.constexpr = 2 * ITERS - 1
 
-        for k in range(0, ITERS - 1):
+        for k in range(ITERS - 1):
             it = ITERS - 1 - k
             step_c = 2 * it
             yk = tl.load(y_hist_ptr + (row * n_steps + step_c) * 16 + flat16).to(tl.float32)
@@ -886,12 +885,7 @@ def _try_load_native_kernels() -> dict | None:
     if model_dir:
         candidates.append(Path(model_dir) / "inference")
     here = Path(__file__).resolve().parent
-    candidates.extend(
-        [
-            here.parent / "dsv41_meta" / "inference",
-            Path("/data/dsv41-solospec/models/DeepSeek-V4.1-Flash-1214/inference"),
-        ]
-    )
+    candidates.append(here.parent / "dsv41_meta" / "inference")
     for cand in candidates:
         kernel_file = cand / "kernel.py"
         if kernel_file.is_file():
@@ -908,8 +902,8 @@ def _try_load_native_kernels() -> dict | None:
                     "sparse_attn": getattr(dsv41_kernel, "sparse_attn", None),
                 }
                 return _NATIVE_KERNELS
-            except Exception:
-                continue
+            except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+                warnings.warn(f"Cannot load optional TileLang kernels: {exc}", RuntimeWarning, stacklevel=2)
     return None
 
 
@@ -948,6 +942,14 @@ def float32_to_e8m0_ceil(amax: torch.Tensor, max_val: float, eps: float = 1e-12)
     return e8m0_to_float32(codes)
 
 
+def _fp8_blocks(w: torch.Tensor, size: int) -> torch.Tensor:
+    """View as [block rows, within row, block columns, within column], padding only the edges."""
+    n, k = w.shape
+    if n % size or k % size:
+        w = F.pad(w, (0, -k % size, 0, -n % size))
+    return w.view(w.shape[0] // size, size, w.shape[1] // size, size)
+
+
 def quantize_fp8_e8m0(
     weight: torch.Tensor, block_size: int = FP8_BLOCK_SIZE
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -955,22 +957,175 @@ def quantize_fp8_e8m0(
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight tensor, got shape {tuple(weight.shape)}")
     n, k = weight.shape
-    w = weight.float()
-    pad_n = (-n) % block_size
-    pad_k = (-k) % block_size
-    if pad_n or pad_k:
-        w_pad = F.pad(w, (0, pad_k, 0, pad_n), value=0.0)
-    else:
-        w_pad = w
-    nb = w_pad.shape[0] // block_size
-    kb = w_pad.shape[1] // block_size
-    blocks = w_pad.view(nb, block_size, kb, block_size)
+    blocks = _fp8_blocks(weight.float(), block_size)
+    nb, _, kb, _ = blocks.shape
     amax = blocks.abs().amax(dim=(1, 3))
     scale_e8m0 = float32_to_e8m0_ceil(amax, FP8_E4M3_MAX, eps=1e-12)
     scale_f32 = e8m0_to_float32(scale_e8m0)
     q = (blocks / scale_f32[:, None, :, None]).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
     q = q.reshape(nb * block_size, kb * block_size)[:n, :k].to(torch.float8_e4m3fn).contiguous()
     return q, scale_e8m0.contiguous()
+
+
+def _delta_norm_loss(norm: torch.Tensor, target: torch.Tensor, delta_weight: float, norm_weight: float) -> torch.Tensor:
+    # Penalize collapse more strongly than overshoot. Both terms have the same units as squared error.
+    gap = target - norm
+    return norm_weight * gap.square() + delta_weight * gap.clamp_min(0).square()
+
+
+def _polish_fp8_codes(
+    bits: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    delta: torch.Tensor,
+    ref: torch.Tensor,
+    target: torch.Tensor,
+    delta_weight: float,
+    norm_weight: float,
+    steps: int,
+) -> torch.Tensor:
+    """Choose an aligned prefix of adjacent-code swaps independently for each flattened block."""
+    v0 = bits.view(torch.float8_e4m3fn).float() * scale
+    # E4M3FN is sign-magnitude. Incrementing the magnitude of either signed zero gives
+    # the first subnormal. Never step past magnitude 0x7e (448) into the NaN code.
+    distance = ref.abs() - v0.abs()
+    outward = (distance > 0) & ((bits & 0x7F) < 0x7E)
+    inward = distance < 0
+    other = bits + outward.byte() - inward.byte()
+    jump = other.view(torch.float8_e4m3fn).float() * scale - v0
+    dq = v0 - base
+    norm_sq = dq.square().sum(1, keepdim=True)
+    dot = (dq * delta).sum(1, keepdim=True)
+    # Differences of squares, not a linearized estimate. Since gain - cost = 2 * jump * delta,
+    # sorting by cost/gain also ranks by projection gain per unit of added squared error.
+    gain = jump * (2 * dq + jump)
+    cost = (jump * (2 * (v0 - ref) + jump)).clamp_min_(0)
+    eligible = (jump * delta > 0) & (gain > 0)
+    order = (cost / gain).masked_fill_(~eligible, torch.inf).argsort(dim=1, stable=True)
+    gain.masked_fill_(~eligible, 0)
+    cost.masked_fill_(~eligible, torch.inf)
+    prefix_gain = gain.gather(1, order).cumsum(1)
+    prefix_cost = cost.gather(1, order).cumsum(1)
+    norm = norm_sq.sqrt()
+    prefix_norm = (norm_sq + prefix_gain).sqrt()
+    loss = prefix_cost + _delta_norm_loss(prefix_norm, target, delta_weight, norm_weight)
+    # Compare cosines without dividing by a possibly zero delta norm. Include the empty prefix.
+    prefix_dot = dot + 0.5 * (prefix_gain - prefix_cost)
+    loss.masked_fill_(prefix_dot * norm < dot * prefix_norm, torch.inf)
+    best, idx = loss.min(1, keepdim=True)
+    take = best < _delta_norm_loss(norm, target, delta_weight, norm_weight)
+    prefix = (torch.arange(bits.shape[1], device=bits.device) <= idx) & take
+    swap = torch.empty_like(prefix).scatter_(1, order, prefix)
+
+    # A large code jump can block smaller profitable swaps later in the ordering.
+    # Optional extra steps each optimize one remaining coordinate against the updated norm.
+    for _ in range(1, steps):
+        current = norm_sq + gain.masked_fill(~swap, 0).sum(1, keepdim=True)
+        current_dot = dot + (jump * delta).masked_fill(~swap, 0).sum(1, keepdim=True)
+        next_norm = (current + gain).sqrt()
+        loss = cost + _delta_norm_loss(next_norm, target, delta_weight, norm_weight)
+        loss.masked_fill_(swap | ((current_dot + jump * delta) * current.sqrt() < current_dot * next_norm), torch.inf)
+        best, idx = loss.min(1, keepdim=True)
+        take = best < _delta_norm_loss(current.sqrt(), target, delta_weight, norm_weight)
+        swap.scatter_(1, idx, take | swap.gather(1, idx))
+    return torch.where(swap, other, bits)
+
+
+def _quantize_delta_blocks(
+    base: torch.Tensor, delta: torch.Tensor, delta_weight: float, norm_weight: float, polish_steps: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized scale search on [blocks, elements], keeping only the best codes and scales."""
+    ref = torch.where(delta == 0, base, base + delta)  # Preserve signed zeros on untouched entries.
+    target = torch.linalg.vector_norm(delta, dim=1, keepdim=True)
+    amax = ref.abs().amax(1, keepdim=True)
+    # A no-op must also round-trip representable weights below the usual RTN scale floor.
+    amax = torch.where((target > 0) & (amax > 0), amax.clamp_min(1e-12), amax)
+    ceil = float32_to_e8m0_ceil(amax, FP8_E4M3_MAX, eps=0.0)
+    # frexp(2**e) returns (0.5, e+1); code 127 represents exponent zero.
+    ceil_code = torch.frexp(e8m0_to_float32(ceil))[1] + 126
+    for shift in (0, -1, 1):
+        code = (ceil_code + shift).clamp_(0, 254).byte()
+        scale = e8m0_to_float32(code)
+        q = (ref / scale).clamp_(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        value = q.float() * scale
+        norm = torch.linalg.vector_norm(value - base, dim=1, keepdim=True)
+        loss = (value - ref).square().sum(1, keepdim=True) + _delta_norm_loss(norm, target, delta_weight, norm_weight)
+        if shift == 0:
+            best_loss, best_code, bits = loss, code, q.view(torch.uint8)
+        else:
+            better = loss < best_loss
+            best_loss = torch.where(better, loss, best_loss)
+            best_code = torch.where(better, code, best_code)
+            bits = torch.where(better, q.view(torch.uint8), bits)
+    if polish_steps:
+        bits = _polish_fp8_codes(
+            bits, e8m0_to_float32(best_code), base, delta, ref, target, delta_weight, norm_weight, polish_steps
+        )
+    return bits, best_code, best_code - ceil_code
+
+
+@torch.no_grad()
+def _quantize_fp8_delta(
+    base_w: torch.Tensor,
+    delta_w: torch.Tensor,
+    block_size: int,
+    delta_weight: float = 4.0,
+    norm_weight: float = 1.0,
+    polish_steps: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if base_w.ndim != 2 or base_w.shape != delta_w.shape:
+        raise ValueError("Expected matching 2D base and delta weights")
+    if block_size <= 0 or polish_steps < 0 or delta_weight < 0 or norm_weight < 0:
+        raise ValueError("Expected positive block_size and nonnegative polish_steps and loss weights")
+    n, k = base_w.shape
+    bs = block_size
+    nb, kb = (n + bs - 1) // bs, (k + bs - 1) // bs
+    bits = torch.empty((n, k), dtype=torch.uint8, device=base_w.device)
+    scales = bits.new_empty((nb, kb))
+    shifts = bits.new_empty((nb, kb), dtype=torch.int8)
+    # Bound sort and prefix-scan scratch for large MTP projections. No per-block Python loop.
+    slab = max(1, (1 << 21) // max(1, kb * bs * bs))
+    for row in range(0, nb, slab):
+        end = min(row + slab, nb)
+        rows = slice(row * bs, end * bs)
+        base = _fp8_blocks(base_w[rows].float(), bs).transpose(1, 2).reshape(-1, bs * bs)
+        delta = _fp8_blocks(delta_w[rows].float(), bs).transpose(1, 2).reshape(-1, bs * bs)
+        q, code, shift = _quantize_delta_blocks(base, delta, delta_weight, norm_weight, polish_steps)
+        unpacked = q.view(end - row, kb, bs, bs).transpose(1, 2).reshape((end - row) * bs, kb * bs)
+        bits[rows] = unpacked[: n - row * bs, :k]
+        scales[row:end] = code.view(end - row, kb)
+        shifts[row:end] = shift.view(end - row, kb)
+    scale = scales.view(torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else e8m0_to_float32(scales)
+    return bits.view(torch.float8_e4m3fn), scale, shifts
+
+
+def quantize_fp8_e8m0_optimal_delta(
+    base_w: torch.Tensor,
+    delta_w: torch.Tensor,
+    *,
+    block_size: int = FP8_BLOCK_SIZE,
+    delta_weight: float = 4.0,
+    norm_weight: float = 1.0,
+    polish_steps: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Merge an FP32 LoRA update into a dequantized FP8 base, preserving small updates.
+
+    When ||dW|| << ||W0||, good weight parity alone can hide a lost update. A single
+    outlier above 448 * 2**e doubles the shared UE8M0 scale for all 32x32 entries.
+    This doubles the absolute subnormal spacing and changes the clipping range, not
+    the precision of normal values common to both grids. E4M3's three fraction bits
+    give up to 12.5% relative spacing: updates below half an ULP round back to W0,
+    erasing both delta energy and direction.
+
+    Search the ceiling exponent and both neighbors, preferring the ceiling on ties.
+    Minimize squared reconstruction error plus a squared delta-norm gap (norm_weight)
+    and extra squared shortfall (delta_weight). Polish only with aligned adjacent
+    codes that improve this objective without decreasing block cosine. A zero update
+    to a representable base stays exact. Counts are relative to the ceiling exponent.
+    """
+    q, scale, shifts = _quantize_fp8_delta(base_w, delta_w, block_size, delta_weight, norm_weight, polish_steps)
+    counts = torch.stack([(shifts == i).sum() for i in (-1, 0, 1)]).tolist()
+    return q, scale, {"exponent_shift_counts": dict(zip(("-1", "0", "+1"), counts, strict=True))}
 
 
 def dequant_fp8_e8m0(
@@ -1018,6 +1173,57 @@ def dequant_fp8_e8m0(
     expanded = scale_f32.repeat_interleave(block_size, dim=0)[:n]
     expanded = expanded.repeat_interleave(block_size, dim=1)[:, :k]
     return (weight.float() * expanded).to(out_dtype)
+
+
+@torch.no_grad()
+def compute_fp8_merge_delta_diagnostics(
+    w0: torch.Tensor,
+    delta: torch.Tensor,
+    w_check: torch.Tensor,
+    *,
+    block_size: int = FP8_BLOCK_SIZE,
+    generator: torch.Generator | None = None,
+) -> dict[str, float]:
+    """Measure weight and update fidelity on identical probes. Empty updates score zero, not NaN."""
+    if w0.ndim != 2 or w0.shape != delta.shape or w0.shape != w_check.shape or block_size <= 0:
+        raise ValueError("Expected matching 2D weights and delta, and a positive block_size")
+    w0, delta, w_check = w0.float(), delta.float(), w_check.float()
+    ref = w0 + delta
+    if generator is None:
+        generator = torch.Generator(device=w0.device).manual_seed(0)
+    x = torch.randn(8, w0.shape[1], generator=generator, device=w0.device, dtype=torch.float32)
+    y_base, y_ref, y_check = F.linear(x, w0), F.linear(x, ref), F.linear(x, w_check)
+    y_err = y_check - y_ref
+    dy, dy_check = y_ref - y_base, y_check - y_base
+
+    def block_norms(t: torch.Tensor) -> torch.Tensor:
+        return torch.linalg.vector_norm(_fp8_blocks(t, block_size), dim=(1, 3))
+
+    def cosine(a: torch.Tensor, b: torch.Tensor, na: torch.Tensor, nb: torch.Tensor) -> torch.Tensor:
+        dot = torch.dot(a.flatten(), b.flatten())
+        return (dot / (na.clamp_min(1e-12) * nb.clamp_min(1e-12))).clamp(-1, 1)
+
+    # Reducing within blocks first avoids accumulating millions of squares in one FP32 norm.
+    ref_blocks = block_norms(ref)
+    err_blocks = block_norms(w_check - ref)
+    dq = w_check - w0
+    dn, qn = block_norms(delta).norm(), block_norms(dq).norm()
+    yn, yqn = dy.norm(), dy_check.norm()
+    active = delta.abs() > 1e-8
+    survived = active & (((delta > 0) & (dq > 0)) | ((delta < 0) & (dq < 0)))
+    metrics = {
+        "rel_weight_err": err_blocks.norm() / ref_blocks.norm().clamp_min(1e-12),
+        "rel_fwd_err": y_err.norm() / y_ref.norm().clamp_min(1e-12),
+        "max_abs_fwd_err": y_err.abs().max(),
+        "delta_l2_ratio": qn / dn.clamp_min(1e-12),
+        "delta_cosine_sim": cosine(dq, delta, qn, dn),
+        "delta_survival_rate": survived.sum() / active.sum().clamp_min(1),
+        "max_block_rel_err": (err_blocks / ref_blocks.clamp_min(1e-12)).max(),
+        "activation_delta_l2_ratio": yqn / yn.clamp_min(1e-12),
+        "activation_delta_cosine_sim": cosine(dy_check, dy, yqn, yn),
+        "delta_to_base_norm_ratio": dn / block_norms(w0).norm().clamp_min(1e-12),
+    }
+    return dict(zip(metrics, torch.stack(list(metrics.values())).tolist(), strict=True))
 
 
 def _encode_e2m1_nibbles(vals: torch.Tensor) -> torch.Tensor:
@@ -1831,7 +2037,7 @@ class FrozenFP8LinearFn(torch.autograd.Function):
                         return kernels["fp8_gemm"](
                             qx, sx, weight, scale, torch.float8_e8m0fnu, block_size=block_size
                         )
-                except Exception as exc:
+                except (RuntimeError, OSError, AssertionError, TypeError, ValueError) as exc:
                     _NATIVE_FP8_FAILED = True
                     warnings.warn(
                         f"TileLang fp8_gemm failed ({type(exc).__name__}: {exc}); "
@@ -1935,7 +2141,7 @@ class FrozenMXFP4LinearFn(torch.autograd.Function):
                             torch.float8_e8m0fnu,
                             act_block_size=FP8_BLOCK_SIZE,
                         )
-                except Exception as exc:
+                except (RuntimeError, OSError, AssertionError, TypeError, ValueError) as exc:
                     _NATIVE_FP4_FAILED = True
                     warnings.warn(
                         f"TileLang fp4_gemm failed ({type(exc).__name__}: {exc}); "
@@ -2763,6 +2969,144 @@ class RowSelectiveLoRALinear(nn.Module):
             local_a, local_b = full_a, full_b
         self.lora_A.data.copy_(local_a.to(device=self.lora_A.device, dtype=torch.float32))
         self.lora_B.data.copy_(local_b.to(device=self.lora_B.device, dtype=torch.float32))
+
+
+def fake_quantize_fp8_e8m0_ste(
+    w_eff: torch.Tensor,
+    *,
+    base_w: torch.Tensor | None = None,
+    block_size: int = FP8_BLOCK_SIZE,
+    mode: Literal["rtn", "optimal_delta"] = "rtn",
+) -> torch.Tensor:
+    """Use the exported FP8 weight in forward and the identity Jacobian in backward."""
+    with torch.no_grad():
+        if mode == "optimal_delta" and base_w is not None:
+            # Keep exponent counts on device: training needs no host-side merge report.
+            q, scale, _ = _quantize_fp8_delta(base_w, w_eff - base_w, block_size)
+        elif mode in ("rtn", "optimal_delta"):
+            q, scale = quantize_fp8_e8m0(w_eff, block_size)
+        else:
+            raise ValueError(f"Unknown FP8 QAT mode: {mode}")
+        w_q = dequant_fp8_e8m0(q, scale, block_size, out_dtype=torch.float32)
+    return w_eff + (w_q - w_eff).detach()
+
+
+class FP8MergedLoRALinearSTE(RowSelectiveLoRALinear):
+    """Train the local FP8 merge on adapter rows, leaving all frozen rows on the original kernel."""
+
+    def __init__(
+        self,
+        base: FrozenQuantLinear,
+        *,
+        rank: int = 256,
+        alpha: float = 512.0,
+        adapter_name: str = "",
+        qat_enabled: bool = True,
+        qat_mode: Literal["rtn", "optimal_delta"] = "rtn",
+        qat_block_size: int = FP8_BLOCK_SIZE,
+    ):
+        super().__init__(base, rank=rank, alpha=alpha, adapter_name=adapter_name)
+        self.qat_enabled = qat_enabled
+        self.qat_mode = qat_mode
+        self.qat_block_size = qat_block_size
+
+    @classmethod
+    def from_row_selective_lora(
+        cls,
+        mod: RowSelectiveLoRALinear,
+        *,
+        qat_enabled: bool = True,
+        qat_mode: Literal["rtn", "optimal_delta"] = "rtn",
+        qat_block_size: int = FP8_BLOCK_SIZE,
+    ) -> FP8MergedLoRALinearSTE:
+        """Share the actual parameters without allocating random replacements or advancing the RNG."""
+        wrapped = cls.__new__(cls)
+        nn.Module.__init__(wrapped)
+        wrapped.base = mod.base
+        wrapped.lora_A, wrapped.lora_B = mod.lora_A, mod.lora_B
+        wrapped.rank, wrapped.alpha, wrapped.scaling = mod.rank, mod.alpha, mod.scaling
+        wrapped.adapter_name, wrapped.lora_enabled = mod.adapter_name, mod.lora_enabled
+        wrapped.training = mod.training
+        wrapped.qat_enabled, wrapped.qat_mode, wrapped.qat_block_size = qat_enabled, qat_mode, qat_block_size
+        return wrapped
+
+    def _merged_linear(self, x: torch.Tensor) -> torch.Tensor:
+        mode, group = self.base.parallel_mode, self.base.tp_group
+        a, b = self.lora_A, self.lora_B
+        # The local product has exactly the base shard's shape. Sum the replicated
+        # factor's gradient across shards before the trainer averages replicas.
+        if mode == "column":
+            x = tp_copy_to_region(x, group)
+            a = tp_copy_to_region(a, group)
+        elif mode == "row":
+            b = tp_copy_to_region(b, group)
+        w0 = self.base.dequantize(out_dtype=torch.float32)
+        w_eff = w0 + self.scaling * (b @ a)
+        w_ste = fake_quantize_fp8_e8m0_ste(w_eff, base_w=w0, block_size=self.qat_block_size, mode=self.qat_mode)
+        y = F.linear(x.float(), w_ste)
+        if mode == "row":
+            y = tp_reduce_from_region(y, group)
+        return y.to(x.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        lora_row_mask: torch.Tensor | slice | None = None,
+        grad_row_mask: torch.Tensor | slice | None = None,
+    ) -> torch.Tensor:
+        if not self.lora_enabled:
+            return self.base(x, active_row_mask=grad_row_mask)
+        if not self.qat_enabled or self.base.quant_type != "fp8":
+            return super().forward(x, lora_row_mask=lora_row_mask, grad_row_mask=grad_row_mask)
+        if lora_row_mask is None:
+            return self._merged_linear(x)
+
+        base_out = self.base(x, active_row_mask=grad_row_mask)
+        if isinstance(lora_row_mask, slice):
+            index = (..., lora_row_mask, slice(None))
+        else:
+            mask = lora_row_mask.to(device=x.device, dtype=torch.bool)
+            if mask.numel() == x.shape[-2]:
+                index = (..., mask.reshape(-1), slice(None))
+            else:
+                index = (mask.reshape(x.shape[:-1]),)
+        x_act = x[index]
+        if x_act.numel() == 0:
+            return base_out
+        out = base_out.clone()
+        out[index] = self._merged_linear(x_act)
+        return out
+
+
+def convert_lora_modules_to_fp8_qat(
+    module: nn.Module,
+    *,
+    qat_enabled: bool = True,
+    qat_mode: Literal["rtn", "optimal_delta"] = "rtn",
+) -> int:
+    """Wrap FP8 LoRA children once, retaining tied modules and optimizer parameter identities."""
+    converted: dict[RowSelectiveLoRALinear, FP8MergedLoRALinearSTE] = {}
+    for name, child in module.named_modules(remove_duplicate=False):
+        if isinstance(child, FP8MergedLoRALinearSTE):
+            child.qat_enabled, child.qat_mode = qat_enabled, qat_mode
+        elif name and isinstance(child, RowSelectiveLoRALinear) and child.base.quant_type == "fp8":
+            if child not in converted:
+                converted[child] = FP8MergedLoRALinearSTE.from_row_selective_lora(
+                    child, qat_enabled=qat_enabled, qat_mode=qat_mode, qat_block_size=child.base.block_size
+                )
+            module.set_submodule(name, converted[child])
+    return len(converted)
+
+
+def set_module_fp8_qat_enabled(module: nn.Module, enabled: bool) -> int:
+    """Toggle fake quantization independently of LoRA enablement and return the wrapper count."""
+    count = 0
+    for child in module.modules():
+        if isinstance(child, FP8MergedLoRALinearSTE):
+            child.qat_enabled = enabled
+            count += 1
+    return count
 
 
 def set_module_lora_enabled(module: nn.Module, enabled: bool) -> None:

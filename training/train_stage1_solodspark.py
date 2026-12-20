@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 import time
 from dataclasses import asdict, dataclass
@@ -41,8 +40,6 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
-
 from dsv41_core import (
     DSV41Config,
     DSV41Model,
@@ -56,11 +53,15 @@ from dsv41_core import (
     enable_compiled_hot_ops,
     load_dsv41_hf_checkpoint,
     make_length_bucketed_draws,
-    make_length_weighted_draws,
     save_torch_atomic,
     solospec_window_el_ce_loss,
 )
-from fp4_fp8_frozen_autograd import RowSelectiveLoRALinear, set_module_lora_enabled
+from fp4_fp8_frozen_autograd import (
+    convert_lora_modules_to_fp8_qat,
+    set_module_fp8_qat_enabled,
+    set_module_lora_enabled,
+)
+from safetensors.torch import load_file, save_file
 
 STAGE1_MTP_LORA_TARGETS = {"wq_a", "wq_b", "wkv", "wo_b", "main_proj"}
 LIVE_STAGE1_MODES = ("live", "live_dp2_tp4", "live_dp4_tp2")
@@ -115,6 +116,9 @@ class Stage1TrainConfig:
     capture_save_hidden: bool = True
     capture_max_records: int = 0
     device: str | None = None
+    fp8_merge_qat: bool = False
+    fp8_merge_qat_mode: str = "rtn"
+    fp8_merge_qat_start_step: int = 0
 
 
 def _compute_stage1_sparse_loss(
@@ -429,8 +433,6 @@ def stage1_live_forward_step(
         sum_ce += float((unit_ce * w_active.float()).sum().item())
         sum_acc += float((accepted.float() * w_active.float()).sum().item())
 
-        if p < cfg.passes - 1:
-            prev_q_draft = q_draft.detach()
         if backward_per_pass:
             if pass_loss.requires_grad:
                 pass_loss.backward()
@@ -539,7 +541,7 @@ def capture_stage1_taps(model: DSV41Model, dataset: SoloSpecCorpusDataset, cfg: 
         teacher_h = cache.hidden[seq[:, None], safe_prev]
         teacher_logits = model.head(teacher_h)
         k_top = min(cfg.capture_topk, teacher_logits.shape[-1])
-        top_l, top_i = teacher_logits.float().topk(k_top, dim=-1)
+        top_i = teacher_logits.float().topk(k_top, dim=-1).indices
         top_p = F.softmax(teacher_logits.float(), dim=-1).gather(-1, top_i)
         gkv_win = gkv_valid = None
         if cfg.enable_global_kv_tap:
@@ -625,7 +627,7 @@ class CachedTapDataset:
         for p in paths:
             try:
                 self.shards.append(torch.load(str(p), map_location="cpu", weights_only=True, mmap=True))
-            except Exception:
+            except (OSError, RuntimeError, TypeError, ValueError):
                 self.shards.append(torch.load(str(p), map_location="cpu", weights_only=True))
         self.offsets: list[tuple[int, int]] = []
         for si, sh in enumerate(self.shards):
@@ -1008,6 +1010,14 @@ def run_stage1_training(
         out_taps = capture_stage1_taps(model, dataset, cfg)
         return {"mode": "capture_taps", "taps_dir": str(out_taps)}
 
+    start_step = 0
+    if cfg.fp8_merge_qat:
+        if cfg.resume:
+            start_step = int(json.loads((Path(cfg.resume) / "train_state.json").read_text(encoding="utf-8"))["step"])
+        convert_lora_modules_to_fp8_qat(
+            model, qat_enabled=start_step >= cfg.fp8_merge_qat_start_step, qat_mode=cfg.fp8_merge_qat_mode
+        )
+
     all_params, rep_params = model.trainable_parameters()
     use_fused = mesh.device.type == "cuda"
     optimizer = torch.optim.AdamW(
@@ -1018,7 +1028,6 @@ def run_stage1_training(
         fused=use_fused,
     )
 
-    start_step = 0
     if cfg.resume:
         start_step = load_stage1_checkpoint(model, optimizer, Path(cfg.resume), load_optimizer=True)
     elif cfg.init_from:
@@ -1067,6 +1076,8 @@ def run_stage1_training(
     t_start = time.perf_counter()
 
     for step in range(start_step, cfg.max_steps):
+        if cfg.fp8_merge_qat and step in (start_step, cfg.fp8_merge_qat_start_step):
+            set_module_fp8_qat_enabled(model, step >= cfg.fp8_merge_qat_start_step)
         t_step0 = time.perf_counter()
         lr_mult = cosine_warmup_lr(step, cfg.max_steps, cfg.warmup_steps, min_ratio=0.0)
         cur_lr = cfg.lr * lr_mult
@@ -1191,6 +1202,9 @@ def parse_args(argv: list[str] | None = None) -> Stage1TrainConfig:
     ap.add_argument("--max-seq-len", type=int, default=8192)
     ap.add_argument("--lora-rank", type=int, default=256)
     ap.add_argument("--lora-alpha", type=float, default=512.0)
+    ap.add_argument("--fp8-merge-qat", action="store_true", help="Train against merged FP8 LoRA weights.")
+    ap.add_argument("--fp8-merge-qat-mode", choices=["rtn", "optimal_delta"], default="rtn")
+    ap.add_argument("--fp8-merge-qat-start-step", type=int, default=0, help="First zero-based step using merged FP8.")
     ap.add_argument("--enable-global-kv-tap", action="store_true", help="Enable zero-init read-only mtp.2 GlobalKVTap into layer-20 global KV.")
     ap.add_argument("--global-kv-tap-heads", type=int, default=None, help="Number of GlobalKVTap query heads (default: config.global_kv_tap_heads=16).")
     ap.add_argument("--global-kv-tap-rank", type=int, default=None, help="GlobalKVTap bottleneck rank (default: config.global_kv_tap_rank=256).")
@@ -1231,6 +1245,9 @@ def parse_args(argv: list[str] | None = None) -> Stage1TrainConfig:
         max_seq_len=ns.max_seq_len,
         lora_rank=ns.lora_rank,
         lora_alpha=ns.lora_alpha,
+        fp8_merge_qat=ns.fp8_merge_qat,
+        fp8_merge_qat_mode=ns.fp8_merge_qat_mode,
+        fp8_merge_qat_start_step=ns.fp8_merge_qat_start_step,
         enable_global_kv_tap=ns.enable_global_kv_tap,
         global_kv_tap_heads=ns.global_kv_tap_heads,
         global_kv_tap_rank=ns.global_kv_tap_rank,

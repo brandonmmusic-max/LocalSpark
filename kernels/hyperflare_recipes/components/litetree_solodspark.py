@@ -7210,7 +7210,11 @@ class PreparedVPTreeVerifier:
         name: str = "vp_tree_verify",
         gather_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         filter_gather_fn: Callable[..., torch.Tensor] | None = None,
+        foresight_beta: float = 0.0,
+        foresight_config: Any = None,
     ) -> None:
+        self.foresight_beta = foresight_beta
+        self.foresight_config = foresight_config
         dev = torch.device(device)
         self.batch = int(batch)
         self.nodes = int(nodes)
@@ -7278,7 +7282,36 @@ class PreparedVPTreeVerifier:
         eos_ids: torch.Tensor | None = None,
         eos_counts: torch.Tensor | None = None,
         carry_block: int = 1,
+        foresight_beta: float = 0.0,
+        foresight_config: Any = None,
+        phase: str = "OTHER",
+        hidden_last: torch.Tensor | None = None,
+        code_prototype: torch.Tensor | None = None,
+        target_edge_log_probs: torch.Tensor | None = None,
+        draft_probs: torch.Tensor | None = None,
+        target_probs: torch.Tensor | None = None,
     ) -> TreeVerificationResult:
+        """Opt in with stochastic draft rows or a positive beta and post-think phase.
+
+        For sharded logits supply already replicated incoming edge log probabilities
+        for fixed-tree guidance, or full post-filter target rows for stochastic
+        traversal. Never infer either from calibrated reach probabilities. A call
+        config overrides the prepared config; pass a zero config to disable tilting.
+        """
+        cfg = self.foresight_config if foresight_config is None else foresight_config
+        beta = foresight_beta or (self.foresight_beta if foresight_config is None else 0.0)
+        if beta:
+            from dataclasses import replace
+            from .foresight_gsi import ForesightGSIConfig
+
+            cfg = replace(cfg or ForesightGSIConfig(), foresight_beta=beta)
+        guide = cfg is not None and cfg.enabled(phase)
+        stochastic = draft_probs is not None
+        need_scores = (stochastic and target_probs is None) or (
+            guide and not stochastic and target_edge_log_probs is None
+        )
+        if need_scores and self.world_size != 1:
+            raise ValueError("sharded traversal needs replicated target_probs; guidance needs target_edge_log_probs")
         batch, nodes = (int(x) for x in tree.tokens.shape)
         if batch != self.batch or nodes != self.nodes:
             raise ValueError(f"Expected tree [{self.batch}, {self.nodes}], got {(batch, nodes)}")
@@ -7328,7 +7361,7 @@ class PreparedVPTreeVerifier:
 
         scores = (
             torch.empty((self.rows, self.local_vocab), dtype=torch.float32, device=device)
-            if self.apply_filters
+            if self.apply_filters or need_scores
             else logits_flat
         )
         partials = torch.empty((self.rows, self.partial_words, self.score_blocks), dtype=torch.float32, device=device)
@@ -7371,7 +7404,7 @@ class PreparedVPTreeVerifier:
             PARTIAL_WORDS=self.partial_words,
             HAS_REQUESTS=self.has_requests,
             APPLY_FILTERS=self.apply_filters,
-            WRITE_SCORES=self.apply_filters,
+            WRITE_SCORES=self.apply_filters or need_scores,
             COMPUTE_RAW_LSE=self.compute_raw_lse,
             HAS_TEMPERATURES=has_temps,
             FIXED_TEMP=fixed_temp,
@@ -7391,6 +7424,14 @@ class PreparedVPTreeVerifier:
             COMPUTE_RAW_LSE=self.compute_raw_lse,
             num_warps=1,
         )
+        if guide:
+            from .foresight_gsi import compute_target_topk_entropy_and_proto_score, pack_vp_summary_foresight_slots
+
+            local_ids = self.vocab_offset + torch.arange(self.local_vocab, device=device)
+            entropy, cosine = compute_target_topk_entropy_and_proto_score(
+                logits_flat.masked_fill(local_ids >= self.vocab_size, -torch.inf), hidden_last, code_prototype,
+            )
+            pack_vp_summary_foresight_slots(summary1, entropy, cosine, cfg=cfg)
         if self.world_size == 1:
             gathered1 = summary1
         elif self._use_gather_fn:
@@ -7498,6 +7539,33 @@ class PreparedVPTreeVerifier:
             num_warps=1,
         )
         sampled_tokens = sampled_flat.view(batch, nodes)
+        if guide or stochastic:
+            from .foresight_gsi import guide_vp_samples, traversal_vp_samples
+
+            enabled = active_b & (seeds_c >= 0)
+            if self.has_requests:
+                enabled &= params.reshape(-1, 6)[slots_c.long().clamp(0, capacity - 1), 0] > 0
+            else:
+                enabled &= (temps_t if has_temps else fixed_temp) > 0
+            # Negative stream ids are disjoint from the stock vocabulary Gumbels.
+            streams = -1 - torch.arange(2 if stochastic else nodes, device=device)
+            uniforms = (murmur3_hash32_cpu(seeds_c[:, None], root_pos_c[:, None], streams).double() + 0.5) / 2**32
+            if stochastic:
+                if target_probs is None:
+                    target_probs = scores[:, :self.vocab_size].view(batch, nodes, -1).softmax(-1).nan_to_num(0.0)
+                sampled_tokens = traversal_vp_samples(
+                    tree, sampled_tokens, target_probs, draft_probs, uniforms, enabled, cfg, phase, gathered1,
+                )
+            else:
+                if target_edge_log_probs is None:
+                    local = scores.view(batch, nodes, -1)
+                    parent = tree.parents.long().clamp_min(0)
+                    rows = torch.arange(batch, device=device)[:, None]
+                    incoming = local[rows, parent, tree.tokens.long().clamp(0, self.vocab_size - 1)]
+                    target_edge_log_probs = incoming - local.logsumexp(-1).gather(1, parent)
+                sampled_tokens = guide_vp_samples(
+                    tree, sampled_tokens, gathered1, target_edge_log_probs, uniforms, enabled, cfg,
+                )
 
         return _run_tree_walk_accept(
             tree,

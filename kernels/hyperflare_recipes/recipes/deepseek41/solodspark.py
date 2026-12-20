@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -39,6 +40,14 @@ from hyperflare_recipes.components.litetree_solodspark import (
     truncate_draft_trees_batched,
 )
 from hyperflare_recipes.recipes.deepseek41.dspark import PreparedGlobalKVIndexBroadcast
+from hyperflare_recipes.recipes.deepseek41.forespark_evict64 import (
+    FORESPARK_STATIC_BUCKETS,
+    SOLODSPARK_RAGGED_MAX_TREE_BATCH,
+    allocate_ragged_tree_budgets,
+    coprune_draft_topk,
+    estimate_verify_round_ms,
+    pack_ragged_tree_verify_metadata,
+)
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.prediction_carry import (
     DEFAULT_CARRY_TOPK,
@@ -203,9 +212,12 @@ def _fake_join_solodspark_draft_kv_commit(
     pass
 
 
-def use_tree_speculation_for_batch(method: str | None, batch: int, *, has_litetree: bool = True) -> bool:
-    """Return True when ``batch`` uses SoloDSpark tree or One-Pass 16-row graphs instead of chain DSpark."""
-    return method in ("solodspark", "solospec-onepass") and has_litetree and 1 <= int(batch) <= SOLODSPARK_MAX_TREE_BATCH
+def use_tree_speculation_for_batch(
+    method: str | None, batch: int, *, has_litetree: bool = True, use_ragged_tree_packing: bool = False,
+) -> bool:
+    """Return whether the selected tree layout admits this batch."""
+    limit = SOLODSPARK_RAGGED_MAX_TREE_BATCH if use_ragged_tree_packing else SOLODSPARK_MAX_TREE_BATCH
+    return method in ("solodspark", "solospec-onepass") and has_litetree and 1 <= int(batch) <= limit
 
 
 def compute_ratio2_max_odd_nodes(
@@ -597,8 +609,73 @@ class OnePassTreeState:
         self.generation[safe] = torch.where(ok, generations, self.generation[safe])
 
 
+class _DraftExperts:
+    """Filter the draft router's ranked top-k immediately before expert dispatch."""
+
+    def __init__(self, experts, text):
+        self.experts = experts
+        self.normalize = text["norm_topk_prob"]
+        self.scale = text["routed_scaling_factor"] if self.normalize else 1.0
+
+    def __getattr__(self, name):
+        return getattr(self.experts, name)
+
+    def __call__(self, source, ids, weights, *, router_logits, **kwargs):
+        # The prepared router already applied bias for selection only. The
+        # original normalization cancels when renormalizing the retained set.
+        ids, weights = coprune_draft_topk(
+            ids, weights, num_experts=router_logits.shape[-1], k_min=3,
+            normalize=self.normalize, scale=self.scale,
+        )
+        return self.experts(source, ids, weights, router_logits=router_logits, **kwargs)
+
+
+def _coprune_draft(draft):
+    """Keep shared backbones and every target layer untouched, including split tails."""
+    tail = getattr(draft, "final_ffn", None)
+    if len(draft.layers) + int(tail is not None) != 3 or len(draft.weights.draft.layers) != 3:
+        raise ValueError("CoPrune requires exactly the mtp.0..2 draft layers")
+
+    def wrap(layer):
+        result = copy(layer)
+        result.experts = _DraftExperts(layer.experts, draft.weights.config.text)
+        return result
+
+    result = copy(draft)
+    result.layers = tuple(wrap(layer) for layer in draft.layers)
+    if tail is not None:
+        result.final_ffn = wrap(tail)
+    return result
+
+
+def _ragged_verify_metadata(tree, active, starts, state_rows, page_table, m_total):
+    """Keep packed decoder storage separate from LiteTree's local node grid."""
+    width = tree.tokens.shape[1]
+    col = torch.arange(width, device=starts.device)
+    # Exhausted trees rank behind every real candidate, including zero-gain ones.
+    gains = tree.reach_probs.masked_fill(col[None, :] >= tree.lengths[:, None], -1.0)
+    budgets = allocate_ragged_tree_budgets(gains, active, m_total=m_total, max_budget=width)
+    lengths = torch.minimum(budgets, tree.lengths)
+    tree = replace(truncate_draft_trees_batched(tree, lengths), lengths=lengths, selected_budget=lengths)
+    packed = pack_ragged_tree_verify_metadata(
+        tree.tokens, tree.parents, tree.positions, lengths, active, m_total=m_total,
+    )
+    meta = Metadata(
+        token_ids=packed.token_ids, positions=packed.positions, requests=packed.requests,
+        query_start_loc=packed.query_start_loc, starts=starts, lengths=packed.lengths,
+        state_rows=state_rows, page_table=page_table,
+        token_page_table=page_table.index_select(0, packed.requests.long()),
+        live_counts=packed.live_counts, sample_indices=torch.arange(m_total, device=starts.device),
+        max_query_tokens=width,
+    )
+    # Padded verifier columns must never alias another request, even at qsl == M.
+    flat = packed.query_start_loc[:-1, None] + col
+    grid = torch.where(col < lengths[:, None], flat, 0)
+    return tree, meta, packed.parents, grid
+
+
 class SoloDSparkTreeRound:
-    """CUDA-graph-safe SoloDSpark adaptive tree speculate-verify-commit round (B = 1..2).
+    """CUDA-graph-safe SoloDSpark tree round (B = 1..2, opt-in ragged B = 1..64).
 
     Pipeline per round (zero host synchronization):
       1. Blend top-8 soft Verifier Prediction Carry into DSpark draft embeddings (noise tail 128799).
@@ -652,9 +729,23 @@ class SoloDSparkTreeRound:
         tree_broadcast: PreparedTreeBroadcast | None = None,
         global_kv_index_broadcast: PreparedGlobalKVIndexBroadcast | None = None,
         async_early_engram: bool = False,
+        use_ragged_tree_packing: bool = False,
+        ragged_m_total: int = 64,
+        use_evict_staircase: bool = False,
+        use_draft_coprune: bool = False,
     ) -> None:
-        if not 1 <= batch <= SOLODSPARK_MAX_TREE_BATCH:
-            raise ValueError(f"SoloDSparkTreeRound supports B in [1, {SOLODSPARK_MAX_TREE_BATCH}], got {batch}")
+        limit = SOLODSPARK_RAGGED_MAX_TREE_BATCH if use_ragged_tree_packing else SOLODSPARK_MAX_TREE_BATCH
+        if not 1 <= batch <= limit:
+            raise ValueError(f"SoloDSparkTreeRound supports B in [1, {limit}], got {batch}")
+        if use_ragged_tree_packing and ragged_m_total not in FORESPARK_STATIC_BUCKETS:
+            raise ValueError(f"ragged_m_total must be one of {FORESPARK_STATIC_BUCKETS}")
+        self.use_ragged_tree_packing = use_ragged_tree_packing
+        self.ragged_m_total = ragged_m_total
+        self.use_evict_staircase = use_evict_staircase
+        self.use_draft_coprune = use_draft_coprune
+        if use_evict_staircase:
+            cost_optimal_widths = (4, 6, 8, 12)
+            cost_optimal_ms = tuple(estimate_verify_round_ms(m) for m in cost_optimal_widths)
         if not 1 <= min_tree_budget <= max_tree_budget <= 64:
             raise ValueError(f"Invalid tree budget range [{min_tree_budget}, {max_tree_budget}]")
         if len(cost_optimal_widths) != len(cost_optimal_ms) or not cost_optimal_widths:
@@ -663,7 +754,7 @@ class SoloDSparkTreeRound:
         if resolved_carry_enabled and carry is None:
             raise ValueError("SoloDSparkTreeRound requires carry state when carry_enabled=True")
         self.decoder = decoder
-        self.draft = draft
+        self.draft = _coprune_draft(draft) if use_draft_coprune else draft
         self.context = context
         self.litetree = litetree
         self.carry = carry
@@ -678,7 +769,7 @@ class SoloDSparkTreeRound:
         self.noise_token_id = int(noise_token_id)
         self.scratch_page_id = int(scratch_page_id)
         self.commit_op = commit_op
-        self.use_cost_optimal_sizing = bool(use_cost_optimal_sizing)
+        self.use_cost_optimal_sizing = bool(use_cost_optimal_sizing or use_evict_staircase)
         self.parent_mix_k = max(1, int(parent_mix_k))
         self.vp_shortlist = vp_shortlist
         self.vp_verifier = vp_verifier
@@ -689,7 +780,8 @@ class SoloDSparkTreeRound:
             callable(getattr(draft, "run_backbone", None)) and callable(getattr(draft, "run_head", None))
         )
         self._supports_early_engram = (
-            callable(getattr(decoder, "publish_tree_engram", None))
+            not use_ragged_tree_packing
+            and callable(getattr(decoder, "publish_tree_engram", None))
             and bool(getattr(getattr(decoder, "table_requests", None), "tree_verify", False))
         )
         self.tree_broadcast = tree_broadcast
@@ -944,8 +1036,9 @@ class SoloDSparkTreeRound:
             max_budget=self.max_tree_budget,
             scratch_page_id=self.scratch_page_id,
         )
-        if fixed_budget is not None:
-            budgets = torch.full((batch,), int(fixed_budget), dtype=torch.int32, device=device)
+        if fixed_budget is not None or (self.use_ragged_tree_packing and not self.use_evict_staircase):
+            width = self.max_tree_budget if fixed_budget is None else int(fixed_budget)
+            budgets = torch.full((batch,), width, dtype=torch.int32, device=device)
             tree = build_best_first_trees_batched(
                 lattice_scores,
                 top_ids,
@@ -992,6 +1085,11 @@ class SoloDSparkTreeRound:
             tree = self.tree_broadcast(tree, starts=starts)
 
         # Stage 5: Early tree Engram publish + confidence update before verify metadata packing and decoder.
+        if self.use_ragged_tree_packing:
+            tree, verify_meta, tree_parents, packed_grid = _ragged_verify_metadata(
+                tree, active, starts, state_rows, page_table, self.ragged_m_total,
+            )
+            active = tree.lengths > 0
         raw_history = None
         if self._supports_early_engram:
             active_lengths = torch.where(
@@ -1033,16 +1131,17 @@ class SoloDSparkTreeRound:
                 max_tree_budget=self.max_tree_budget,
             )
 
-        verify_meta, tree_parents = pack_tree_verify_metadata(
-            tree,
-            active=active,
-            starts=starts,
-            state_rows=state_rows,
-            page_table=page_table,
-            qsl=self._verify_qsl,
-            live_counts=self._verify_live_counts,
-            sample_indices=self._verify_sample_indices,
-        )
+        if not self.use_ragged_tree_packing:
+            verify_meta, tree_parents = pack_tree_verify_metadata(
+                tree,
+                active=active,
+                starts=starts,
+                state_rows=state_rows,
+                page_table=page_table,
+                qsl=self._verify_qsl,
+                live_counts=self._verify_live_counts,
+                sample_indices=self._verify_sample_indices,
+            )
         if raw_history is not None:
             hidden, logits, auxiliary, records = self.decoder(
                 verify_meta,
@@ -1066,6 +1165,9 @@ class SoloDSparkTreeRound:
             elif self._overlap_context_main:
                 pending_context_main = self.context.start_prepare_main(auxiliary, anchors=(logits,))
 
+        if self.use_ragged_tree_packing:
+            # Sampling and logprob commit both consume the original [B, W] grid.
+            logits = logits.index_select(0, packed_grid.flatten())
         verify_logits_3d = logits.view(batch, self.max_tree_budget, -1)
         if self.vp_verifier is not None:
             verification = self.vp_verifier(
@@ -1113,10 +1215,13 @@ class SoloDSparkTreeRound:
         else:
             self.decoder.commit(accepted_counts, records, verify_meta, accepted_path=verification.path_nodes)
         if pool is not None:
-            term_flat = (
-                torch.arange(batch, dtype=torch.int64, device=device) * self.max_tree_budget
-                + verification.terminal_node.to(torch.int64)
-            )
+            if self.use_ragged_tree_packing:
+                term_flat = packed_grid.gather(1, verification.terminal_node.long().clamp_min(0)[:, None]).flatten()
+            else:
+                term_flat = (
+                    torch.arange(batch, dtype=torch.int64, device=device) * self.max_tree_budget
+                    + verification.terminal_node.to(torch.int64)
+                )
             save_hidden(hidden[term_flat], pool.last_hidden, state_rows, active.bool())
         if (
             self.carry_enabled
@@ -1457,7 +1562,7 @@ class _LocalMarkovProjection:
 
 
 class PreparedSoloDSparkHeliosRound:
-    """Helios-callable SoloDSpark tree round registered for B = 1..2."""
+    """Helios-callable SoloDSpark tree round, optionally with fixed-capacity verification."""
 
     def __init__(
         self,
@@ -1483,14 +1588,24 @@ class PreparedSoloDSparkHeliosRound:
         shared_markov_root=None,
         shared_markov_mix=None,
         shared_vp_shortlist_gather=None,
+        use_ragged_tree_packing: bool = False,
+        ragged_m_total: int = 64,
+        use_evict_staircase: bool = False,
+        use_draft_coprune: bool = False,
     ) -> None:
+        if use_ragged_tree_packing and ragged_m_total not in FORESPARK_STATIC_BUCKETS:
+            raise ValueError(f"ragged_m_total must be one of {FORESPARK_STATIC_BUCKETS}")
+        self.use_ragged_tree_packing = use_ragged_tree_packing
+        self.ragged_m_total = ragged_m_total
+        self.use_evict_staircase = use_evict_staircase
+        self.use_draft_coprune = use_draft_coprune
         self.owner = owner
         self.batch = int(batch)
         self.max_tree_budget = int(max_tree_budget)
         self.min_tree_budget = int(min(min_tree_budget, max_tree_budget))
         self.hedge_weight = float(hedge_weight)
         self.hedge_top_p = float(hedge_top_p)
-        self.use_cost_optimal_sizing = bool(use_cost_optimal_sizing)
+        self.use_cost_optimal_sizing = bool(use_cost_optimal_sizing or use_evict_staircase)
         self.cost_optimal_widths = tuple(int(v) for v in cost_optimal_widths)
         self.cost_optimal_ms = tuple(float(c) for c in cost_optimal_ms)
         self.carry_enabled = carry_enabled
@@ -1530,7 +1645,7 @@ class PreparedSoloDSparkHeliosRound:
         block = int(o.block_size) if self.draft_block_size is None else self.draft_block_size
         self._resolved_draft_block_size = block
         draft_tokens = b * block
-        verify_tokens = b * w
+        verify_tokens = self.ragged_m_total if self.use_ragged_tree_packing else b * w
         blocks = int(o.inputs.page_tables.shape[1])
         self._has_parameters = hasattr(o.requests, "parameters")
         self._state_rows_2d = o.inputs.request_state_rows.ndim == 2
@@ -1560,22 +1675,38 @@ class PreparedSoloDSparkHeliosRound:
             sample_indices=draft_samples,
             max_query_tokens=block,
         )
-        verify_qsl = torch.arange(0, verify_tokens + 1, w, dtype=torch.int32, device=device)
         verify_pt = torch.zeros((b, blocks), dtype=torch.int32, device=device)
+        if self.use_ragged_tree_packing:
+            live = min(verify_tokens, b * w)
+            verify_qsl = torch.arange(b + 1, dtype=torch.int32, device=device) * live // b
+            verify_lengths = verify_qsl.diff()
+            verify_requests = torch.searchsorted(
+                verify_qsl[1:], torch.arange(verify_tokens, dtype=torch.int32, device=device),
+                right=True, out_int32=True,
+            ).remainder_(b)
+            verify_pages = verify_pt.index_select(0, verify_requests.long())
+        else:
+            live = verify_tokens
+            verify_qsl = torch.arange(0, verify_tokens + 1, w, dtype=torch.int32, device=device)
+            verify_lengths = torch.full((b,), w, dtype=torch.int32, device=device)
+            verify_requests = torch.arange(b, dtype=torch.int32, device=device)[:, None].expand(b, w).reshape(-1).contiguous()
+            verify_pages = _expand_token_page_table(verify_pt, b, w)
         verify_meta = Metadata(
             token_ids=torch.zeros((verify_tokens,), dtype=torch.int64, device=device),
             positions=torch.arange(verify_tokens, dtype=torch.int64, device=device),
-            requests=torch.arange(b, dtype=torch.int32, device=device)[:, None].expand(b, w).reshape(-1).contiguous(),
+            requests=verify_requests,
             query_start_loc=verify_qsl,
             starts=torch.zeros((b,), dtype=torch.int64, device=device),
-            lengths=torch.full((b,), w, dtype=torch.int32, device=device),
+            lengths=verify_lengths,
             state_rows=torch.arange(1, b + 1, dtype=torch.int64, device=device),
             page_table=verify_pt,
-            token_page_table=_expand_token_page_table(verify_pt, b, w),
-            live_counts=torch.tensor([verify_tokens, b], dtype=torch.int32, device=device),
+            token_page_table=verify_pages,
+            live_counts=torch.tensor([live, min(live, b)], dtype=torch.int32, device=device),
             sample_indices=torch.arange(verify_tokens, dtype=torch.int64, device=device),
             max_query_tokens=w,
         )
+        if live < verify_tokens:
+            verify_meta.positions[live:].fill_(-1)
         effective_carry = bool(solodspark.carry_enabled) if self.carry_enabled is None else bool(self.carry_enabled)
         shard = getattr(o.weights, "shard", None)
         world_size = 1 if shard is None else int(shard.world_size)
@@ -1890,7 +2021,8 @@ class PreparedSoloDSparkHeliosRound:
                 )
         async_early_engram = False
         if (
-            aux_stream is not None
+            not self.use_ragged_tree_packing
+            and aux_stream is not None
             and callable(getattr(getattr(decoder_op, "table_requests", None), "start_publish_tree_engram", None))
         ):
             for layer in getattr(decoder_op, "layers", ()):
@@ -1932,6 +2064,10 @@ class PreparedSoloDSparkHeliosRound:
             tree_broadcast=tree_broadcast,
             global_kv_index_broadcast=global_kv_index_broadcast,
             async_early_engram=async_early_engram,
+            use_ragged_tree_packing=self.use_ragged_tree_packing,
+            ragged_m_total=self.ragged_m_total,
+            use_evict_staircase=self.use_evict_staircase,
+            use_draft_coprune=self.use_draft_coprune,
         )
 
     def _publish_confidence(self, tree: DraftTreeBatch, active: torch.Tensor) -> None:

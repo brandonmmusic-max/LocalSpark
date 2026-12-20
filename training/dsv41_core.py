@@ -26,27 +26,24 @@ for frozen-base LoRA training on 8x NVIDIA B200 (`DP2 x TP4` or `DP8`) and CPU s
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import warnings
-from contextlib import nullcontext
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import global_kv_tap_reference as tap_reference
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import safe_open
-from torch.nn.utils.rnn import pad_sequence
-from torch.utils.checkpoint import checkpoint as grad_checkpoint
-
 from fp4_fp8_frozen_autograd import (
     FP4_BLOCK_SIZE,
     FP8_BLOCK_SIZE,
@@ -58,7 +55,6 @@ from fp4_fp8_frozen_autograd import (
     default_dequant_chunk_n,
     dequant_fp8_e8m0,
     e8m0_to_float32,
-    fake_act_quant_fp8_e8m0,
     fused_hc_split_sinkhorn_triton,
     grouped_moe_forward_no_grad,
     quantize_fp8_e8m0,
@@ -68,6 +64,13 @@ from fp4_fp8_frozen_autograd import (
     tp_gather_from_region,
     tp_reduce_from_region,
 )
+from safetensors.torch import safe_open
+from torch import nn
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+compute_tap_health_telemetry = tap_reference.compute_tap_health_telemetry
+compute_tap_sink_anti_collapse_loss = tap_reference.compute_tap_sink_anti_collapse_loss
 
 DraftRoutingMode = Literal["none", "verifier_pool", "shared_topk", "pvd_truncated"]
 _NATIVE_SPARSE_ATTN_FAILED = False
@@ -123,7 +126,7 @@ class ProcessMesh:
         return self.tp_rank == 0
 
     @classmethod
-    def setup(cls, tp_size: int = 1, device_override: str | None = None) -> "ProcessMesh":
+    def setup(cls, tp_size: int = 1, device_override: str | None = None) -> ProcessMesh:
         if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
             global_rank = int(os.environ["RANK"])
             world_size = int(os.environ["WORLD_SIZE"])
@@ -315,7 +318,7 @@ class DSV41Config:
         )
 
     @classmethod
-    def from_checkpoint_dir(cls, model_dir: str | Path, max_seq_len: int = 8192) -> "DSV41Config":
+    def from_checkpoint_dir(cls, model_dir: str | Path, max_seq_len: int = 8192) -> DSV41Config:
         root = Path(model_dir)
         inf_cfg_path = root / "inference" / "config.json"
         hf_cfg_path = root / "config.json"
@@ -453,7 +456,7 @@ class DSV41Config:
         with_engram: bool = True,
         weight_dtype: Literal["fp8", "bf16", "fp32"] = "fp8",
         expert_dtype: Literal["fp4", "fp8", "bf16", "fp32"] = "fp4",
-    ) -> "DSV41Config":
+    ) -> DSV41Config:
         """2-layer synthetic DeepSeek-V4.1 config exercising CSA2, mHC, Engram, MXFP4 MoE, and DSpark."""
         assert n_layers >= 2 and dim % 32 == 0 and vocab_size % 8 == 0
         compress_ratios = (0, 2) + (1,) * max(0, n_layers - 2) + (0,) * n_mtp_layers
@@ -679,10 +682,13 @@ def dense_masked_attn_with_sink(
     attn_sink: torch.Tensor,
     attn_mask: torch.Tensor,
     softmax_scale: float,
-) -> torch.Tensor:
+    *,
+    live_queries: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Differentiable masked attention with `attn_sink` for `[B, M, H, D]` over `[B, N, D]`.
 
     `attn_mask`: `[B, M, N]` boolean (`True` = attend).
+    With `live_queries`, also return the detached mean sink probability over those rows.
     """
     bsz, m, h, d = q.shape
     n = kv.shape[1]
@@ -694,10 +700,15 @@ def dense_masked_attn_with_sink(
         scores = torch.einsum("bmhd,bnd->bmhn", q.float(), kv.float()) * softmax_scale
     scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
     sink_col = attn_sink.float().view(1, 1, h, 1).expand(bsz, m, h, 1)
-    probs = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)[..., :n]
+    distribution = torch.softmax(torch.cat((scores, sink_col), dim=-1), dim=-1)
+    probs = distribution[..., :n]
     if use_bf16_tc:
-        return torch.bmm(probs.to(kv.dtype).reshape(bsz, m * h, n), kv).view(bsz, m, h, d).to(q.dtype)
-    return torch.einsum("bmhn,bnd->bmhd", probs, kv.float()).to(q.dtype)
+        output = torch.bmm(probs.to(kv.dtype).reshape(bsz, m * h, n), kv).view(bsz, m, h, d).to(q.dtype)
+    else:
+        output = torch.einsum("bmhn,bnd->bmhd", probs, kv.float()).to(q.dtype)
+    if live_queries is not None:
+        return output, tap_reference.mean_live_sink_mass(distribution[..., -1], live_queries)
+    return output
 
 
 def enable_compiled_hot_ops(mode: str = "default") -> bool:
@@ -723,6 +734,7 @@ def build_engram_token_map(model_dir: str | Path | None, cfg: DSV41Config) -> li
     if not (mroot / "tokenizer.json").is_file():
         return None
     import sys as _sys
+
     from transformers import AutoTokenizer  # type: ignore
 
     tokenizer = AutoTokenizer.from_pretrained(str(mroot))
@@ -1064,7 +1076,7 @@ class DSV41Compressor(nn.Module):
 
     @torch.no_grad()
     def forward_prefix(self, x: torch.Tensor) -> torch.Tensor | None:
-        bsz, seqlen, _ = x.shape
+        _bsz, seqlen, _ = x.shape
         ratio = self.compress_ratio
         if ratio == 1:
             return self.norm(self.wkv(x))
@@ -1433,6 +1445,7 @@ class DSV41Attention(nn.Module):
                             self.softmax_scale,
                         )
                 except Exception as exc:
+                    logging.getLogger(__name__).debug("Native sparse attention failed", exc_info=True)
                     _NATIVE_SPARSE_ATTN_FAILED = True
                     warnings.warn(
                         f"TileLang sparse_attn failed ({type(exc).__name__}: {exc}); "
@@ -1695,34 +1708,33 @@ class DSV41Gate(nn.Module):
                         i_out[b, cols] = F.pad(
                             shared.unsqueeze(0).expand(cols.numel(), -1), (0, self.topk - k_eff), value=-1
                         )
-        elif draft_routing_mode == "pvd_truncated":
+        elif draft_routing_mode == "pvd_truncated" and 0 <= k_eff < self.topk:
             # Row-selective truncation matching SoloSpec's `truncate_pvd_draft_topk_inplace`.
-            if 0 <= k_eff < self.topk:
-                d_flat = d_mask.reshape(-1)
-                dw = weights[d_flat]  # [Nd, K]
-                di = indices[d_flat]
-                if k_eff == 0:
-                    new_w = torch.zeros_like(dw)
-                    new_i = torch.full_like(di, -1)
-                else:
-                    total_mass = dw.sum(dim=-1, keepdim=True).clamp_min(1e-20)
-                    kept_w = dw[:, :k_eff]
-                    retained_frac = kept_w.sum(dim=-1, keepdim=True) / total_mass
-                    do_trunc = retained_frac >= draft_min_retained_mass
-                    renorm_w = F.pad(
-                        kept_w / kept_w.sum(dim=-1, keepdim=True).clamp_min(1e-20) * self.route_scale,
-                        (0, self.topk - k_eff),
-                        value=0.0,
-                    )
-                    trunc_i = F.pad(di[:, :k_eff], (0, self.topk - k_eff), value=-1)
-                    new_w = torch.where(do_trunc, renorm_w, dw)
-                    new_i = torch.where(do_trunc, trunc_i, di)
-                w_out = w_out.reshape(-1, self.topk)
-                i_out = i_out.reshape(-1, self.topk)
-                w_out[d_flat] = new_w
-                i_out[d_flat] = new_i
-                w_out = w_out.view(bsz, seqlen, self.topk)
-                i_out = i_out.view(bsz, seqlen, self.topk)
+            d_flat = d_mask.reshape(-1)
+            dw = weights[d_flat]  # [Nd, K]
+            di = indices[d_flat]
+            if k_eff == 0:
+                new_w = torch.zeros_like(dw)
+                new_i = torch.full_like(di, -1)
+            else:
+                total_mass = dw.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+                kept_w = dw[:, :k_eff]
+                retained_frac = kept_w.sum(dim=-1, keepdim=True) / total_mass
+                do_trunc = retained_frac >= draft_min_retained_mass
+                renorm_w = F.pad(
+                    kept_w / kept_w.sum(dim=-1, keepdim=True).clamp_min(1e-20) * self.route_scale,
+                    (0, self.topk - k_eff),
+                    value=0.0,
+                )
+                trunc_i = F.pad(di[:, :k_eff], (0, self.topk - k_eff), value=-1)
+                new_w = torch.where(do_trunc, renorm_w, dw)
+                new_i = torch.where(do_trunc, trunc_i, di)
+            w_out = w_out.reshape(-1, self.topk)
+            i_out = i_out.reshape(-1, self.topk)
+            w_out[d_flat] = new_w
+            i_out[d_flat] = new_i
+            w_out = w_out.view(bsz, seqlen, self.topk)
+            i_out = i_out.view(bsz, seqlen, self.topk)
 
         return w_out.reshape(-1, self.topk), i_out.reshape(-1, self.topk)
 
@@ -1773,7 +1785,7 @@ class DSV41Expert(nn.Module):
 class _PackedExpertProjView:
     """Zero-copy read/write view of one projection inside `DSV41MoE`'s packed 3D tensors."""
 
-    __slots__ = ("weight", "scale")
+    __slots__ = ("scale", "weight")
 
     def __init__(self, weight: torch.Tensor, scale: torch.Tensor | None):
         self.weight = weight
@@ -1785,7 +1797,7 @@ class _PackedExpertView:
 
     __slots__ = ("w1", "w2", "w3")
 
-    def __init__(self, moe: "DSV41MoE", global_idx: int):
+    def __init__(self, moe: DSV41MoE, global_idx: int):
         self.w1 = _PackedExpertProjView(
             moe.resolve_expert_slice(global_idx, "w1", "weight"),
             moe.resolve_expert_slice(global_idx, "w1", "scale"),
@@ -1805,7 +1817,7 @@ class _PackedExpertsProxy:
 
     __slots__ = ("_moe",)
 
-    def __init__(self, moe: "DSV41MoE"):
+    def __init__(self, moe: DSV41MoE):
         self._moe = moe
 
     def __len__(self) -> int:
@@ -2399,6 +2411,7 @@ class GlobalKVTap(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         self.kv_source_layer = int(cfg.kv_source_layers[-1]) if cfg.kv_source_layers else -1
         self.index_source_layer = int(cfg.index_source_layers[-1]) if cfg.index_source_layers else -1
+        self._last_sink_mass: torch.Tensor | float | None = None
 
         self.in_norm = RMSNorm(self.dim, self.norm_eps, device=device)
         self.in_norm.weight = nn.Parameter(
@@ -2441,6 +2454,11 @@ class GlobalKVTap(nn.Module):
         )
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
 
+    @property
+    def last_sink_mass(self) -> float | None:
+        """Defer device-to-host synchronization until metrics are read."""
+        return None if self._last_sink_mass is None else float(self._last_sink_mass)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -2450,6 +2468,7 @@ class GlobalKVTap(nn.Module):
     ) -> torch.Tensor:
         """Cross-attend `[W, M, dim]` draft states to read-only `[W, K, head_dim]` layer-20 global KV."""
         if global_kv.size(1) == 0:
+            self._last_sink_mass = 1.0
             return torch.zeros_like(x)
         work_dtype = x.dtype
         x_norm = self.in_norm(x)
@@ -2462,7 +2481,9 @@ class GlobalKVTap(nn.Module):
 
         live_q = block_positions >= 0
         attn_mask = global_kv_valid[:, None, :] & live_q[:, :, None]
-        o = dense_masked_attn_with_sink(q, global_kv.to(work_dtype), self.attn_sink, attn_mask, self.softmax_scale)
+        o, self._last_sink_mass = dense_masked_attn_with_sink(
+            q, global_kv.to(work_dtype), self.attn_sink, attn_mask, self.softmax_scale, live_queries=live_q
+        )
         o = apply_rotary_emb_outplace(o, freqs, self.rope_head_dim, inverse=True)
 
         o_low = F.linear(o.flatten(2), self.o_down.weight.to(work_dtype))
@@ -3122,7 +3143,8 @@ class DSV41Model(nn.Module):
         pre_norm = self.mtp[-1].hc_pre(h, pre_mix)
         tap = getattr(self.mtp[-1], "global_kv_tap", None)
         if tap is not None and global_kv is not None and global_kv_valid is not None:
-            pre_norm = pre_norm + tap(pre_norm, block_positions, global_kv, global_kv_valid)
+            tap_positions = block_positions.masked_fill(~block_valid, -1)
+            pre_norm = pre_norm + tap(pre_norm, tap_positions, global_kv, global_kv_valid)
         normed = self.mtp[-1].norm(pre_norm)
         return pre_norm, normed
 
@@ -3144,7 +3166,7 @@ _SHARD_DIM_MAP = {
 
 def _normalize_hf_key(raw_key: str) -> str:
     """Normalize HuggingFace or DeepSeek inference checkpoint keys to `DSV41Model` parameter paths."""
-    name = raw_key[len("model.") :] if raw_key.startswith("model.") else raw_key
+    name = raw_key.removeprefix("model.")
     name = name.replace("self_attn", "attn")
     if not name.startswith("vision."):
         name = name.replace("mlp", "ffn")
@@ -3234,8 +3256,6 @@ def load_dsv41_hf_checkpoint(
 
     tp_rank = model.mesh.tp_rank
     tp_size = model.mesh.tp_size
-    n_experts = model.cfg.n_routed_experts
-    mtp_n_experts = model.cfg.dspark_n_routed_experts or n_experts
 
     # Build lookup dicts ONCE (O(1) per key across 96K checkpoint keys instead of O(N^2)).
     params_map: dict[str, torch.Tensor] = dict(model.named_parameters())
@@ -3247,9 +3267,10 @@ def load_dsv41_hf_checkpoint(
 
     for shard_path in shard_files:
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
-            for raw_key in f.keys():
+            tensor_names = f.keys()
+            for raw_key in tensor_names:
                 norm = _normalize_hf_key(raw_key)
-                if norm.startswith("vision.") or norm.startswith("aligner.") or norm.startswith("image_"):
+                if norm.startswith(("vision.", "aligner.", "image_")):
                     skipped += 1
                     continue
                 if norm.startswith("mtp.") and norm.split(".", 2)[-1] in ("embed.weight", "head.weight"):
@@ -3601,6 +3622,167 @@ def cosine_warmup_lr(step: int, total_steps: int, warmup_steps: int, min_ratio: 
     denom = max(1, total_steps - warmup_steps)
     progress = min(1.0, float(step - warmup_steps) / float(denom))
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def wsd_lr(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    *,
+    min_ratio: float = 0.0,
+    decay_type: Literal["cosine", "linear", "sqrt"] = "cosine",
+) -> float:
+    """Warm up, hold, then reach the floor on the last optimizer update."""
+    if decay_type not in ("cosine", "linear", "sqrt"):
+        raise ValueError(f"Unknown WSD decay type: {decay_type}")
+    if total_steps <= 1:
+        return 1.0
+    if step < warmup_steps and warmup_steps > 0:
+        return (step + 1) / warmup_steps
+    start = max(warmup_steps, total_steps - max(decay_steps, 0))
+    if step < start or start >= total_steps:
+        return 1.0
+    if step >= total_steps - 1:
+        return min_ratio
+    progress = (step - start) / (total_steps - 1 - start)
+    if decay_type == "cosine":
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif decay_type == "sqrt":
+        factor = 1.0 - math.sqrt(progress)
+    else:
+        factor = 1.0 - progress
+    return min_ratio + (1.0 - min_ratio) * factor
+
+
+def compute_lr_multiplier(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    *,
+    schedule: Literal["cosine", "wsd"] = "cosine",
+    min_lr_ratio: float = 0.0,
+    decay_steps: int = 0,
+    decay_type: Literal["cosine", "linear", "sqrt"] = "cosine",
+) -> float:
+    if not 0.0 <= min_lr_ratio <= 1.0:
+        raise ValueError("min_lr_ratio must be in [0, 1]")
+    if schedule == "cosine":
+        return cosine_warmup_lr(step, total_steps, warmup_steps, min_ratio=min_lr_ratio)
+    if schedule != "wsd":
+        raise ValueError(f"Unknown LR schedule: {schedule}")
+    if decay_steps <= 0:
+        decay_steps = max(1, round(0.2 * max(total_steps - warmup_steps, 1)))
+    return wsd_lr(step, total_steps, warmup_steps, decay_steps, min_ratio=min_lr_ratio, decay_type=decay_type)
+
+
+def build_stage1_param_groups(
+    model: DSV41Model,
+    *,
+    base_lr: float,
+    weight_decay: float,
+    tap_lr_mult: float = 1.0,
+    head_lr_mult: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Partition trainable tensors by effective LR and weight decay, preserving parameter names."""
+    groups: dict[tuple[str, float], dict[str, Any]] = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        decay = weight_decay
+        if ".global_kv_tap." in name:
+            group, mult = "global_kv_tap", float(tap_lr_mult)
+            if param.ndim <= 1:
+                decay = 0.0
+        elif ".markov_head." in name or ".confidence_head." in name:
+            group, mult = "mtp_heads", float(head_lr_mult)
+        else:
+            group, mult = "mtp_lora", 1.0
+        key = (group, decay)
+        if key not in groups:
+            groups[key] = {
+                "name": group, "lr_mult": mult, "lr": base_lr * mult, "weight_decay": decay,
+                "params": [], "param_names": [],
+            }
+        groups[key]["params"].append(param)
+        groups[key]["param_names"].append(name)
+    return list(groups.values())
+
+
+class ModelEMA:
+    """FP32 moving averages of named parameters, local to each tensor-parallel rank."""
+
+    def __init__(
+        self,
+        named_parameters: Mapping[str, nn.Parameter] | Iterable[tuple[str, nn.Parameter]],
+        decay: float,
+        warmup_decay: bool = True,
+    ) -> None:
+        if not 0.0 < decay < 1.0:
+            raise ValueError("EMA decay must be in (0, 1)")
+        self.params = dict(named_parameters)
+        self.decay = decay
+        self.warmup_decay = warmup_decay
+        self.num_updates = 0
+        self.shadow = {name: p.detach().to(dtype=torch.float32, copy=True) for name, p in self.params.items()}
+
+    @torch.no_grad()
+    def update(self) -> None:
+        self.num_updates += 1
+        decay = self.decay
+        if self.warmup_decay:
+            decay = min(decay, (1 + self.num_updates) / (10 + self.num_updates))
+        for name, p in self.params.items():
+            self.shadow[name].lerp_(p.float(), 1.0 - decay)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay,
+            "warmup_decay": self.warmup_decay,
+            "num_updates": self.num_updates,
+            "shadow": self.shadow,
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        shadow = state["shadow"]
+        if shadow.keys() != self.params.keys() or any(shadow[n].shape != p.shape for n, p in self.params.items()):
+            raise ValueError("EMA checkpoint does not match named model parameters")
+        self.decay = float(state["decay"])
+        self.warmup_decay = bool(state["warmup_decay"])
+        self.num_updates = int(state["num_updates"])
+        for name, tensor in self.shadow.items():
+            tensor.copy_(shadow[name])
+
+    @contextmanager
+    def apply_shadow(self) -> Iterator[None]:
+        """Temporarily install EMA weights without replacing optimizer parameter objects."""
+        originals = {}
+        try:
+            with torch.no_grad():
+                for name, p in self.params.items():
+                    originals[name] = p.detach().clone()
+                    p.copy_(self.shadow[name])
+            yield
+        finally:
+            with torch.no_grad():
+                for name, value in originals.items():
+                    self.params[name].copy_(value)
+
+    @staticmethod
+    def checkpoint_path(directory: Path, tp_rank: int) -> Path:
+        return directory / ("ema_state.pt" if tp_rank == 0 else f"ema_state_tp{tp_rank}.pt")
+
+    @torch.no_grad()
+    def restore(self, directory: Path, tp_rank: int) -> None:
+        path = self.checkpoint_path(directory, tp_rank)
+        if path.is_file():
+            self.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+        else:
+            # A pre-EMA checkpoint must start averaging the restored weights, not the initialization.
+            self.num_updates = 0
+            for name, p in self.params.items():
+                self.shadow[name].copy_(p)
 
 
 def file_sha256(path: str | Path) -> str:

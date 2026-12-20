@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import logging
 import signal
 import time
 from dataclasses import asdict, dataclass
@@ -41,26 +41,28 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
-
 from dsv41_core import (
     DSV41Config,
     DSV41Model,
+    ModelEMA,
     PrefixCache,
     ProcessMesh,
     SoloSpecCorpusDataset,
     build_engram_token_map,
+    build_stage1_param_groups,
     collate_solospec_batch,
-    cosine_warmup_lr,
+    compute_lr_multiplier,
+    compute_tap_health_telemetry,
+    compute_tap_sink_anti_collapse_loss,
     dspark_l1_ce_chunked,
     enable_compiled_hot_ops,
     load_dsv41_hf_checkpoint,
     make_length_bucketed_draws,
-    make_length_weighted_draws,
     save_torch_atomic,
     solospec_window_el_ce_loss,
 )
-from fp4_fp8_frozen_autograd import RowSelectiveLoRALinear, set_module_lora_enabled
+from fp4_fp8_frozen_autograd import set_module_lora_enabled
+from safetensors.torch import load_file, save_file
 
 STAGE1_MTP_LORA_TARGETS = {"wq_a", "wq_b", "wkv", "wo_b", "main_proj"}
 LIVE_STAGE1_MODES = ("live", "live_dp2_tp4", "live_dp4_tp2")
@@ -115,6 +117,16 @@ class Stage1TrainConfig:
     capture_save_hidden: bool = True
     capture_max_records: int = 0
     device: str | None = None
+    lr_schedule: Literal["cosine", "wsd"] = "cosine"
+    min_lr_ratio: float = 0.0
+    wsd_decay_steps: int = 0
+    wsd_decay_type: Literal["cosine", "linear", "sqrt"] = "cosine"
+    ema_decay: float = 0.0
+    tap_lr_mult: float = 1.0
+    head_lr_mult: float = 1.0
+    lambda_tap_sink_reg: float = 0.0
+    tap_sink_low: float = 0.15
+    tap_sink_high: float = 0.85
 
 
 def _compute_stage1_sparse_loss(
@@ -321,6 +333,20 @@ def _next_carry_from_logits(
     return next_anchors, carry
 
 
+def _stage1_pass_loss(
+    model: DSV41Model, cfg: Stage1TrainConfig, unit_loss: torch.Tensor, active: torch.Tensor
+) -> torch.Tensor:
+    # Gradients are divided by the global active window count after accumulation.
+    if cfg.lambda_tap_sink_reg > 0:
+        tap = model.mtp[-1].global_kv_tap
+        if tap is None:
+            raise ValueError("--lambda-tap-sink-reg requires --enable-global-kv-tap")
+        unit_loss = unit_loss + cfg.lambda_tap_sink_reg * compute_tap_sink_anti_collapse_loss(
+            tap.attn_sink, target_low=cfg.tap_sink_low, target_high=cfg.tap_sink_high
+        )
+    return (unit_loss * active.float()).sum()
+
+
 def stage1_live_forward_step(
     model: DSV41Model,
     batch: dict[str, torch.Tensor],
@@ -419,7 +445,7 @@ def stage1_live_forward_step(
             temperature=cfg.temperature,
         )
         w_active = valid.any(dim=-1)
-        pass_loss = (unit_loss * w_active.float()).sum()
+        pass_loss = _stage1_pass_loss(model, cfg, unit_loss, w_active)
         loss_sum_val += float(pass_loss.detach().item())
 
         n_u = float(w_active.sum().item())
@@ -429,8 +455,6 @@ def stage1_live_forward_step(
         sum_ce += float((unit_ce * w_active.float()).sum().item())
         sum_acc += float((accepted.float() * w_active.float()).sum().item())
 
-        if p < cfg.passes - 1:
-            prev_q_draft = q_draft.detach()
         if backward_per_pass:
             if pass_loss.requires_grad:
                 pass_loss.backward()
@@ -539,7 +563,7 @@ def capture_stage1_taps(model: DSV41Model, dataset: SoloSpecCorpusDataset, cfg: 
         teacher_h = cache.hidden[seq[:, None], safe_prev]
         teacher_logits = model.head(teacher_h)
         k_top = min(cfg.capture_topk, teacher_logits.shape[-1])
-        top_l, top_i = teacher_logits.float().topk(k_top, dim=-1)
+        _top_l, top_i = teacher_logits.float().topk(k_top, dim=-1)
         top_p = F.softmax(teacher_logits.float(), dim=-1).gather(-1, top_i)
         gkv_win = gkv_valid = None
         if cfg.enable_global_kv_tap:
@@ -626,6 +650,7 @@ class CachedTapDataset:
             try:
                 self.shards.append(torch.load(str(p), map_location="cpu", weights_only=True, mmap=True))
             except Exception:
+                logging.getLogger(__name__).debug("Cannot map tap shard; retrying buffered load", exc_info=True)
                 self.shards.append(torch.load(str(p), map_location="cpu", weights_only=True))
         self.offsets: list[tuple[int, int]] = []
         for si, sh in enumerate(self.shards):
@@ -795,7 +820,7 @@ def stage1_cached_forward_step(
             )
 
         w_active = valid.any(dim=-1)
-        pass_loss = (unit_loss * w_active.float()).sum()
+        pass_loss = _stage1_pass_loss(model, cfg, unit_loss, w_active)
         loss_sum_val += float(pass_loss.detach().item())
         total_units += float(w_active.sum().item())
         sum_el += float((unit_el * w_active.float()).sum().item())
@@ -832,14 +857,7 @@ def stage1_cached_forward_step(
 # ---------------------------------------------------------------------------
 
 
-def save_stage1_checkpoint(
-    model: DSV41Model,
-    optimizer: torch.optim.Optimizer,
-    step: int,
-    cfg: Stage1TrainConfig,
-    ckpt_dir: Path,
-) -> None:
-    """Save unsharded FP32 MTP LoRA + Markov/Confidence heads plus per-rank optimizer state."""
+def _export_stage1_weights(model: DSV41Model, cfg: Stage1TrainConfig, ckpt_dir: Path) -> None:
     mesh = model.mesh
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -888,6 +906,26 @@ def save_stage1_checkpoint(
             **tap_state,
         }
         save_file(heads_dict, str(ckpt_dir / "stage1_heads.safetensors"))
+
+
+def save_stage1_checkpoint(
+    model: DSV41Model,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    cfg: Stage1TrainConfig,
+    ckpt_dir: Path,
+    *,
+    ema: ModelEMA | None = None,
+) -> None:
+    """Keep resume weights at the root and export a separate unsharded EMA adapter and heads."""
+    mesh = model.mesh
+    _export_stage1_weights(model, cfg, ckpt_dir)
+    if ema is not None:
+        with ema.apply_shadow():
+            _export_stage1_weights(model, cfg, ckpt_dir / "ema")
+        if mesh.is_dp_main:
+            save_torch_atomic(ema.state_dict(), ema.checkpoint_path(ckpt_dir, mesh.tp_rank))
+    if mesh.is_main:
         (ckpt_dir / "train_state.json").write_text(
             json.dumps({"step": step, "config": asdict(cfg)}, indent=2), encoding="utf-8"
         )
@@ -906,12 +944,28 @@ def save_stage1_checkpoint(
         dist.barrier()
 
 
+def _restore_stage1_optimizer(model: DSV41Model, optimizer: torch.optim.Optimizer, state: dict[str, Any]) -> None:
+    """Match Adam moments by name across grouped and legacy model-order checkpoints."""
+    saved = state["param_groups"]
+    names = {p: name for name, p in model.named_parameters() if p.requires_grad}
+    if "param_names" in saved[0]:
+        ids = {name: i for group in saved for name, i in zip(group["param_names"], group["params"], strict=True)}
+    else:
+        ids = dict(zip(names.values(), saved[0]["params"], strict=True))
+    if ids.keys() != set(names.values()):
+        raise ValueError("Stage 1 optimizer checkpoint does not match trainable parameters")
+    # Keep current group membership, decay exclusions and LR multipliers even on resume.
+    groups = [dict(group, params=[ids[names[p]] for p in group["params"]]) for group in optimizer.param_groups]
+    optimizer.load_state_dict({"state": state["state"], "param_groups": groups})
+
+
 def load_stage1_checkpoint(
     model: DSV41Model,
     optimizer: torch.optim.Optimizer,
     ckpt_dir: Path,
     *,
     load_optimizer: bool = True,
+    ema: ModelEMA | None = None,
 ) -> int:
     """Restore Stage 1 LoRA, Markov/Confidence heads, and optimizer state; returns resumed step."""
     mesh = model.mesh
@@ -947,7 +1001,9 @@ def load_stage1_checkpoint(
     step = int(json.loads((ckpt_dir / "train_state.json").read_text(encoding="utf-8"))["step"]) if load_optimizer else 0
     if load_optimizer and opt_path.is_file():
         payload = torch.load(str(opt_path), map_location="cpu", weights_only=False)
-        optimizer.load_state_dict(payload["optimizer"])
+        _restore_stage1_optimizer(model, optimizer, payload["optimizer"])
+    if ema is not None:
+        ema.restore(ckpt_dir, mesh.tp_rank)
     return step
 
 
@@ -1011,18 +1067,24 @@ def run_stage1_training(
     all_params, rep_params = model.trainable_parameters()
     use_fused = mesh.device.type == "cuda"
     optimizer = torch.optim.AdamW(
-        all_params,
+        build_stage1_param_groups(
+            model, base_lr=cfg.lr, weight_decay=cfg.weight_decay,
+            tap_lr_mult=cfg.tap_lr_mult, head_lr_mult=cfg.head_lr_mult,
+        ),
         lr=cfg.lr,
         betas=(cfg.beta1, cfg.beta2),
         weight_decay=cfg.weight_decay,
         fused=use_fused,
     )
 
+    if cfg.init_from and not cfg.resume:
+        load_stage1_checkpoint(model, optimizer, Path(cfg.init_from), load_optimizer=False)
+    ema = None
+    if cfg.ema_decay > 0:
+        ema = ModelEMA(((n, p) for n, p in model.named_parameters() if p.requires_grad), cfg.ema_decay)
     start_step = 0
     if cfg.resume:
-        start_step = load_stage1_checkpoint(model, optimizer, Path(cfg.resume), load_optimizer=True)
-    elif cfg.init_from:
-        load_stage1_checkpoint(model, optimizer, Path(cfg.init_from), load_optimizer=False)
+        start_step = load_stage1_checkpoint(model, optimizer, Path(cfg.resume), ema=ema)
 
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1063,15 +1125,19 @@ def run_stage1_training(
         draws = rng.integers(0, len(tap_ds), size=total_draws)
         seq_lens = None
 
-    history: list[dict[str, float]] = []
+    history: list[dict[str, Any]] = []
+    lr_keys = {"mtp_lora": "lr_lora", "mtp_heads": "lr_heads", "global_kv_tap": "lr_tap"}
     t_start = time.perf_counter()
 
     for step in range(start_step, cfg.max_steps):
         t_step0 = time.perf_counter()
-        lr_mult = cosine_warmup_lr(step, cfg.max_steps, cfg.warmup_steps, min_ratio=0.0)
+        lr_mult = compute_lr_multiplier(
+            step, cfg.max_steps, cfg.warmup_steps, schedule=cfg.lr_schedule, min_lr_ratio=cfg.min_lr_ratio,
+            decay_steps=cfg.wsd_decay_steps, decay_type=cfg.wsd_decay_type,
+        )
         cur_lr = cfg.lr * lr_mult
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
         optimizer.zero_grad(set_to_none=True)
         local_units = 0.0
@@ -1126,6 +1192,8 @@ def run_stage1_training(
             tap_grad_norm = float(g_sq**0.5)
         grad_norm = mesh.clip_grad_norm_tp(all_params, rep_params, cfg.max_grad_norm)
         optimizer.step()
+        if ema is not None:
+            ema.update()
 
         vec = torch.tensor(
             [step_metrics["loss_sum"], step_metrics["el_sum"], step_metrics["l1_sum"], step_metrics["ce_sum"], step_metrics["acc_sum"]],
@@ -1135,9 +1203,10 @@ def run_stage1_training(
         mesh.all_reduce_dp_tensor(vec)
         loss_u, el_u, l1_u, ce_u, acc_u = (vec / global_units).tolist()
         step_s = max(time.perf_counter() - t_step0, 1e-6)
-        row = {
+        row: dict[str, Any] = {
             "step": step + 1,
             "lr": cur_lr,
+            **{lr_keys[pg["name"]]: pg["lr"] for pg in optimizer.param_groups},
             "loss": loss_u,
             "el": el_u,
             "markov_l1": l1_u,
@@ -1150,7 +1219,7 @@ def run_stage1_training(
             "elapsed_s": round(time.perf_counter() - t_start, 2),
         }
         if tap_mod is not None:
-            row["tap_o_up_norm"] = round(float(tap_mod.o_up.weight.detach().float().norm().item()), 6)
+            row.update(compute_tap_health_telemetry(tap_mod, step=step + 1))
             row["tap_grad_norm"] = round(tap_grad_norm, 6)
         if step_pad_lens:
             row["mean_pad_len"] = round(sum(step_pad_lens) / len(step_pad_lens), 1)
@@ -1161,12 +1230,12 @@ def run_stage1_training(
             print(json.dumps(row), flush=True)
 
         if ((step + 1) % cfg.save_steps == 0) or preempted["flag"]:
-            save_stage1_checkpoint(model, optimizer, step + 1, cfg, out_dir / f"checkpoint-{step + 1:06d}")
+            save_stage1_checkpoint(model, optimizer, step + 1, cfg, out_dir / f"checkpoint-{step + 1:06d}", ema=ema)
             if preempted["flag"]:
                 break
 
     final_dir = out_dir / "final"
-    save_stage1_checkpoint(model, optimizer, history[-1]["step"] if history else start_step, cfg, final_dir)
+    save_stage1_checkpoint(model, optimizer, history[-1]["step"] if history else start_step, cfg, final_dir, ema=ema)
     return {"final_dir": str(final_dir), "history": history, "trainable_params": sum(p.numel() for p in all_params)}
 
 
@@ -1197,6 +1266,16 @@ def parse_args(argv: list[str] | None = None) -> Stage1TrainConfig:
     ap.add_argument("--lambda-markov", type=float, default=0.5)
     ap.add_argument("--lambda-conf", type=float, default=0.5)
     ap.add_argument("--lr", type=float, default=1.0e-4)
+    ap.add_argument("--lr-schedule", choices=["cosine", "wsd"], default="cosine")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.0)
+    ap.add_argument("--wsd-decay-steps", type=int, default=0)
+    ap.add_argument("--wsd-decay-type", choices=["cosine", "linear", "sqrt"], default="cosine")
+    ap.add_argument("--ema-decay", type=float, default=0.0, help="Enable EMA and export weights under ema/ when positive.")
+    ap.add_argument("--tap-lr-mult", type=float, default=1.0, help="Try 3.0-5.0 with --enable-global-kv-tap.")
+    ap.add_argument("--head-lr-mult", type=float, default=1.0)
+    ap.add_argument("--lambda-tap-sink-reg", type=float, default=0.0)
+    ap.add_argument("--tap-sink-low", type=float, default=0.15)
+    ap.add_argument("--tap-sink-high", type=float, default=0.85)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--warmup-steps", type=int, default=100)
@@ -1237,6 +1316,16 @@ def parse_args(argv: list[str] | None = None) -> Stage1TrainConfig:
         lambda_markov=ns.lambda_markov,
         lambda_conf=ns.lambda_conf,
         lr=ns.lr,
+        lr_schedule=ns.lr_schedule,
+        min_lr_ratio=ns.min_lr_ratio,
+        wsd_decay_steps=ns.wsd_decay_steps,
+        wsd_decay_type=ns.wsd_decay_type,
+        ema_decay=ns.ema_decay,
+        tap_lr_mult=ns.tap_lr_mult,
+        head_lr_mult=ns.head_lr_mult,
+        lambda_tap_sink_reg=ns.lambda_tap_sink_reg,
+        tap_sink_low=ns.tap_sink_low,
+        tap_sink_high=ns.tap_sink_high,
         weight_decay=ns.weight_decay,
         max_grad_norm=ns.max_grad_norm,
         warmup_steps=ns.warmup_steps,

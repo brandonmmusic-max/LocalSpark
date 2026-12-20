@@ -109,40 +109,52 @@ Removing paged MTP KV attention and all `7` draft DSA indexer scans per verifica
 | `b16_w2` | `10.251` | `10.446` (`+194.7 us`) | **`10.005`** | **`-246.1 us`** |
 | `b16_w8` | `19.992` | `20.389` (`+397.2 us`) | **`19.717`** | **`-274.9 us`** |
 
-## 4. 600 W SM120 `TP2` Throughput and 5-Run Tetris Coding-Peak (`T=1.0`)
+## 4. 600 W SM120 `TP2` Throughput, Open SM120 PR Stack, and 5-Run Tetris Coding-Peak (`T=1.0`)
 
 ### Conditions
 
 Measured on `2x` NVIDIA RTX PRO 6000 Blackwell Workstation Edition GPUs (`600 W`, zero clock or thermal throttling, `GPU clocks: ok`), AMD Threadripper PRO 9965WX host (`GPUs 1` and `4` spanning opposite halves of the I/O die), compared against published SM120 `TP2` community receipts: `jcartu/WARMIND-NemoChonk-Nano-95B-DUO-FLARE-gb202` (`lil-bench` receipt `aDTahWJu27W6`, `600 W`, PCIe `NODE` root-port topology) and `eidonix/NemoChonk-Nano-95B-A7B-Preview-FLARE@gb202` (native BF16 GDP + `DCP2` KV sharding, measured at `32K` context and `T=0.0`).
 
+A third 600 W build (`mode_b_stacked_d7`, `gb202-tp2-202612201653`, receipt `aed46a30-764c-49b2-b049-27414a26556e.json.gz`, status: benchmarked pre-release-gate) layers `9` open community SM120 optimization features (`12` open PRs: `local-inference-lab/flashinfer` `#607`, `#610`, `#616`, `#603`, `#535` and `local-inference-lab/hyperflare-recipes` `#552`, `#561`, `#556`, `#514`, `#572`, `#557`, `#543`) plus `--lm-head-quantization bf12` onto `mode_b_win256_pre_attn`. Because `mode_b_stacked_d7` incorporates open unmerged kernel PRs and bit-exact BF12 `lm_head`, it requires separate full release-gate qualification prior to any signed package release.
+
 ![600 W SM120 TP2 Comparison and 5-Run Tetris Coding-Peak](../assets/nemochonk_600w_and_tetris.png)
 
 ### 600 W `lil-bench` Comparison
 
-| Metric | LocalSpark `mode_b_d7` (600 W) | LocalSpark `mode_a_d7` (600 W) | `jcartu/WARMIND` (`aDTahWJu27W6`, 600 W) | `eidonix` `gb202-tp2` (BF16 GDP, `DCP2`, `T=0.0`) |
-|---|---:|---:|---:|---:|
-| Live KV Pool | **`12.47M`** (`12,468,224`) | `10.20M` (`10,199,040`) | `10.10M` (`10,104,448`) | `18.37M` (`DCP2` sharded) |
-| Prefill `32K` (`tok/s` / TTFT) | **`35,221`** (`0.930s`) | `34,580` (`0.947s`) | `31,816` (`1.030s`) | `18,518` (`1.74s`) |
-| Prefill `128K` (`tok/s` / TTFT) | **`32,512`** (`4.031s`) | `31,976` (`4.099s`) | `29,826` (`4.394s`) | `18,136` (`7.10s`) |
-| Decode `C1 @ 0K` (`tok/s`) | `411.9` | `400.9` | `429.3` | `—` |
-| Decode `C1 @ 64K` (`tok/s`) | `435.2` | **`439.4`** (`AL 2.061`) | `439.0` | `288.5` (`32K` ctx) |
-| Decode `C1 @ 128K` (`tok/s`) | `404.4` | `431.1` (`AL 2.036`) | `456.3` | `—` |
-| Decode `C8 @ 0K / 64K / 128K` | `1,841.8 / 1,656.4 / 1,495.2` | `1,823.6 / 1,639.3 / 1,495.6` | `1,948.9 / 1,731.7 / 1,628.0` | `1,307.1` (`32K` ctx) |
-| Decode `C16 @ 0K / 64K / 128K` | `2,739.9 / 2,457.0 / 2,277.8` | `2,672.1 / N/A* / 2,202.3` | `2,955.5 / 2,636.1 / 2,468.2` | `1,978.6` (`32K` ctx) |
+| Metric | LocalSpark `mode_b_stacked_d7` (600 W + SM120 PRs) | LocalSpark `mode_b_d7` (600 W) | LocalSpark `mode_a_d7` (600 W) | `jcartu/WARMIND` (`aDTahWJu27W6`, 600 W) | `mode_b_stacked_d7` vs `jcartu` |
+|---|---:|---:|---:|---:|---:|
+| Live KV Pool | **`12.51M`** (`12,509,184`) | `12.47M` (`12,468,224`) | `10.20M` (`10,199,040`) | `10.10M` (`10,104,448`) | **`+2,404,736` (`+23.80%`)** |
+| Prefill `32K` (`tok/s` / TTFT) | **`35,035`** (`0.935s`) | **`35,221`** (`0.930s`) | `34,580` (`0.947s`) | `31,816` (`1.030s`) | **`+3,219` (`+10.12%`)** |
+| Prefill `128K` (`tok/s` / TTFT) | **`32,356`** (`4.051s`) | **`32,512`** (`4.031s`) | `31,976` (`4.099s`) | `29,826` (`4.394s`) | **`+2,530` (`+8.48%`)** |
+| Decode `C1 @ 0K` (`tok/s`) | `415.6` (`AL 1.663`) | `411.9` (`AL 1.651`) | `400.9` (`AL 1.636`) | `429.3` (`AL 1.643`) | `-13.7` (`-3.20%`) |
+| Decode `C1 @ 64K` (`tok/s`) | `394.8` (`AL 1.752`) | `435.2` (`AL 1.850`) | **`439.4`** (`AL 2.061`) | `439.0` (`AL 1.777`) | `-44.1` (`-10.05%`) |
+| Decode `C1 @ 128K` (`tok/s`) | `389.4` (`AL 1.914`) | `404.4` (`AL 1.682`) | `431.1` (`AL 2.036`) | `456.3` (`AL 1.939`) | `-66.9` (`-14.67%`) |
+| Decode `C8 @ 0K` (`tok/s`) | `1,899.6` (`AL 1.605`) | `1,841.8` (`AL 1.558`) | `1,823.6` (`AL 1.594`) | `1,948.9` (`AL 1.598`) | `-49.3` (`-2.53%`) |
+| Decode `C8 @ 64K` (`tok/s`) | **`1,776.7`** (`AL 1.568`) | `1,656.4` (`AL 1.581`) | `1,639.3` (`AL 1.637`) | `1,731.7` (`AL 1.606`) | **`+45.0` (`+2.60%`)** |
+| Decode `C8 @ 128K` (`tok/s`) | **`1,708.1`** (`AL 1.639`) | `1,495.2` (`AL 1.617`) | `1,495.6` (`AL 1.690`) | `1,628.0` (`AL 1.945`) | **`+80.1` (`+4.92%`)** |
+| Decode `C16 @ 0K` (`tok/s`) | **`2,968.7`** (`AL 1.563`) | `2,739.9` (`AL 1.590`) | `2,672.1` (`AL 1.569`) | `2,955.5` (`AL 1.605`) | **`+13.2` (`+0.45%`)** |
+| Decode `C16 @ 64K` (`tok/s`) | **`2,667.0`** (`AL 1.573`) | `2,457.0` (`AL 1.562`) | `N/A*` | `2,636.1` (`AL 1.647`) | **`+30.9` (`+1.17%`)** |
+| Decode `C16 @ 128K` (`tok/s`) | **`2,554.0`** (`AL 1.629`) | `2,277.8` (`AL 1.610`) | `2,202.3` (`AL 1.628`) | `2,468.2` (`AL 1.705`) | **`+85.8` (`+3.47%`)** |
 
-*\*`mode_a_d7` at 600 W logged an invalid measurement sentinel (`-3.0`) on `C16 @ 64K`; all remaining 10 cells completed cleanly.*
+*\*`mode_a_d7` at 600 W logged an invalid measurement sentinel (`-3.0`) on `C16 @ 64K`; all remaining 10 cells completed cleanly. External reference: `eidonix/NemoChonk-Nano-95B-A7B-Preview-FLARE@gb202` (native BF16 GDP + `DCP2`, `18.37M` sharded KV, measured at `32K` context and `T=0.0`) records `18,518` / `18,136 tok/s` prefill (`32K` / `128K`) and `288.5` (`C1`), `1,307.1` (`C8`), `1,978.6 tok/s` (`C16`).*
 
-**Interconnect attribution:** On `2x` 96 GiB GPUs at 600 W, `mode_b_d7` leads `jcartu`'s `aDTahWJu27W6` receipt by `+10.70%` on 32K prefill (`35,221` vs `31,816 tok/s`), `+9.01%` on 128K prefill (`32,512` vs `29,826 tok/s`), and `+23.39%` on non-DCP2 live KV capacity (`12.47M` vs `10.10M` tokens), while `mode_a_d7` reaches `439.4 tok/s` at `C1 @ 64K` (`+0.4 tok/s` over `jcartu`'s `439.0`). Across batched decode (`C16 @ 0K`), the `0.71 ms/round` gap between the `9965WX` cross-I/O-die PCIe pair (`9.40 ms/round`) and `jcartu`'s `NODE` PCIe pair (`8.69 ms/round`) reproduces identically on the matched `stock_d3` control (`2,690.3` vs `2,955.5 tok/s`).
+**Interconnect and stacked-kernel attribution:** Even across the Threadripper PRO `9965WX` cross-I/O-die PCIe hop (which adds `0.71 ms/round` relative to `jcartu`'s `NODE` PCIe pair on the matched `stock_d3` control), `mode_b_stacked_d7` outperforms `jcartu`'s `600 W` `aDTahWJu27W6` receipt on **`7/11` `lil-bench` cells** (all `3/3` `C16` cells up to `2,968.7 tok/s`, both long-context `C8` cells at `64K` and `128K`, and both prefill cells) while providing **`+23.80%`** larger non-DCP2 live KV capacity (`12,509,184` vs `10,104,448` tokens, `32.57 GiB/GPU` loaded with BF12 `lm_head`). On held-out `eval_60` (`60/60`, `0` errors, `0` loops), `mode_b_stacked_d7` reaches `454.4 tok/s` (`tau_eff=1.979`) at `C=1` and **`2,617.5 tok/s`** (`tau_eff=2.077`) at `C=16`.
+
+Per-graph GPU latency deltas (`mode_b_stacked_d7` vs unstacked `mode_b_d7` at `600 W`) isolate both the batched speedup and the small-batch trade-off:
+- **Batched and single-token-verify wins:** `b1_w1` `-61.2 us` (`3.389` vs `3.450 ms`), `b8_w2` `-480.9 us` (`6.931` vs `7.412 ms`), `b8_w4` **`-1,192.7 us`** (`9.086` vs `10.279 ms`), `b8_w8` **`-1,095.0 us`** (`13.344` vs `14.439 ms`), `b16_w2` **`-869.2 us`** (`9.081` vs `9.950 ms`), and `b16_w8` **`-1,249.3 us`** (`18.104` vs `19.353 ms`).
+- **Small-batch speculative trade-off:** `b1_w2` (`+173.4 us`), `b1_w4` (`+365.6 us`), and `b1_w8` (`+533.2 us`) incur small-M dispatch overhead from the stacked `flashinfer#610` / `flashinfer#535` routes, accounting for the `C1 @ 64K / 128K` dip relative to unstacked `mode_b_d7` (`394.8 / 389.4` vs `435.2 / 404.4 tok/s`).
 
 ### 5-Run Tetris Browser-Game Coding-Peak (600 W, Default `T=1.0`, `min_p=0.005`, `max_tokens=8192`)
 
-All `20` runs (`2` overlays x `2` thinking modes x `5` trials) executed at default sampling with zero server errors. Both median and best sustained rates plus 1-second burst peaks are reported for both thinking configurations:
+All `30` runs (`3` builds x `2` thinking modes x `5` trials) executed at default sampling with zero server errors. Both median and best sustained rates plus 1-second burst peaks are reported for both thinking configurations:
 
 | Overlay & Thinking Mode | Mean (`tok/s`) | Median (`tok/s`) | Best Run (`tok/s`) | Min Run (`tok/s`) | 1s Peak Mean (`tok/s`) | 1s Peak Median (`tok/s`) | 1s Peak Best (`tok/s`) | Complete (`stop`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mode_b_stacked_d7` (`default` thinking) | `455.4` | `459.0` | `463.2` | `438.1` | `626.9` | `642.2` | **`719.2`** | `0 / 5` (`8192` cap) |
+| `mode_b_stacked_d7` (`reasoning_none`) | `519.0` | `515.3` | `536.1` | `502.1` | `722.2` | `720.3` | **`749.2`** | `2 / 5` |
 | `mode_b_d7` (`default` thinking) | `441.7` | `441.6` | `449.4` | `428.1` | `525.9` | `526.1` | `598.2` | `0 / 5` (`8192` cap) |
 | **`mode_b_d7` (`reasoning_none`)** | **`526.6`** | **`542.5`** | **`559.5`** | `459.0` | **`742.9`** | **`744.3`** | **`758.2`** | **`3 / 5`** |
-| **`mode_a_d7` (`default` thinking)** | **`510.2`** | **`547.5`** | **`573.0`** | `436.7` | `624.7` | `652.1` | **`698.1`** | `0 / 5` (`8192` cap) |
+| **`mode_a_d7` (`default` thinking)** | **`510.2`** | **`547.5`** | **`573.0`** | `436.7` | `624.7` | `652.1` | `698.1` | `0 / 5` (`8192` cap) |
 | `mode_a_d7` (`reasoning_none`) | `508.7` | `525.1` | `538.3` | `475.1` | `742.6` | `736.2` | **`788.2`** | `2 / 5` |
 
 ## 5. Six-Suite Lossless Live Serving Qualification (`T=1.0`)
@@ -185,5 +197,5 @@ Because target weights are strictly frozen and Hyperflare executes exact multi-r
 - **Base model:** Mistral AI (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, revision `9cd610c3`, Mistral 5 Ecosystem Open-Weight License). Target backbone, Pixtral vision tower, tokenizer, and initial MTP weights remain frozen.
 - **Training compute donation:** **Lambda Labs** (`lambda.ai`) donated the `8x` NVIDIA H100 80GB SXM5 compute used for on-policy rollout capture, Block-22 V-decoder warm-start, 8-arm online distillation, and serving-exact evaluation.
 - **Speculative training foundation:** NVIDIA NVLabs **SoloSpec** (`NVlabs/SoloSpec`, MIT License) for the expected-length speculative training objective, and **NVIDIA Hyperflare** (`NVIDIA/hyperflare-inference`, Apache-2.0) for the `v0.7.7` runtime, adaptive verification, and vocabulary-parallel exact rejection sampling.
-- **Recipes and SM120 kernels:** **Local Inference Lab** (`local-inference-lab/hyperflare-recipes` and `local-inference-lab/flashinfer` / `b12x`, Apache-2.0, including `llm-inference-bench` and `lil-bench`).
+- **Recipes and SM120 kernels:** **Local Inference Lab** (`local-inference-lab/hyperflare-recipes` and `local-inference-lab/flashinfer` / `b12x`, Apache-2.0, including `llm-inference-bench` and `lil-bench`). The stacked `mode_b_stacked_d7` 600 W evaluation incorporates open SM120 optimization PRs authored by **`aliasocracy`** (`flashinfer` `#607`/`#610`/`#616`, `hyperflare-recipes` `#552`/`#561`/`#556`/`#557`/`#543`), **`lukealonso`** (`hyperflare-recipes` `#572`), **`WynnD`** (`hyperflare-recipes` `#514`), **`kirillbilchenko`** (`flashinfer` `#603`), and **`fernandaspets`** (`flashinfer` `#535`).
 - **LocalSpark Mistral 5 architecture, placement ablation, local-window ring MTP, SM120 Triton kernels, evaluation, and qualification:** Brandon M. Music (Local Inference Lab).

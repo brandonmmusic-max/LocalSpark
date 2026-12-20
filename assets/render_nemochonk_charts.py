@@ -677,64 +677,88 @@ def render_600w_and_tetris(data: dict) -> None:
     ma = s6["arms"]["mode_a_d7_600w"]
     jc = s6["community_references"]["jcartu_warmind_600w"]
     ei = s6["community_references"]["eidonix_gb202_tp2_dcp2"]
+    st_blk = data["stacked_600w"]
+    ms = st_blk["arms"]["mode_b_stacked_d7_600w"]
+    st_cmp = st_blk["comparisons"]["vs_jcartu_warmind_600w"]
+    st_lat = st_blk["comparisons"]["per_graph_latency_vs_unstacked_mode_b_600w"]
 
+    pf32_s, pf128_s = ms["lil_bench"]["prefill"]["32k"]["tok_per_s"], ms["lil_bench"]["prefill"]["128k"]["tok_per_s"]
     pf32_b, pf128_b = mb["lil_bench"]["prefill"]["32k"]["tok_per_s"], mb["lil_bench"]["prefill"]["128k"]["tok_per_s"]
     pf32_a, pf128_a = ma["lil_bench"]["prefill"]["32k"]["tok_per_s"], ma["lil_bench"]["prefill"]["128k"]["tok_per_s"]
     pf32_j, pf128_j = jc["prefill"]["32k"]["tok_per_s"], jc["prefill"]["128k"]["tok_per_s"]
-    pf32_e, pf128_e = ei["prefill"]["32k"]["tok_per_s"], ei["prefill"]["128k"]["tok_per_s"]
+
+    c16_0_s = ms["lil_bench"]["decode"]["c16_0k"]["tok_per_s"]
+    c16_64_s = ms["lil_bench"]["decode"]["c16_64k"]["tok_per_s"]
+    c16_128_s = ms["lil_bench"]["decode"]["c16_128k"]["tok_per_s"]
+    c16_0_b = mb["lil_bench"]["decode"]["c16_0k"]["tok_per_s"]
+    c16_128_b = mb["lil_bench"]["decode"]["c16_128k"]["tok_per_s"]
+    c16_0_j = jc["decode"]["c16_0k"]["tok_per_s"]
+    c16_128_j = jc["decode"]["c16_128k"]["tok_per_s"]
 
     p32_vs_j = (pf32_b - pf32_j) / pf32_j * 100.0
     p128_vs_j = (pf128_b - pf128_j) / pf128_j * 100.0
-    kv_vs_j = (mb["startup"]["kv_tokens"] - jc["kv_tokens"]) / jc["kv_tokens"] * 100.0
+    kv_s_vs_j = st_cmp["kv_expansion_pct"]
+    c16_128_vs_j = st_cmp["cells"]["c16_128k"]["delta_pct"]
 
-    # Left panel top: Prefill 32K, Prefill 128K, Live KV Pool (non-DCP2 TP2)
+    # Left panel top: 3 headline bar comparisons (C16 @ 0K, C16 @ 128K, Prefill 32K)
     cmp_rows = [
-        ("Prefill 32K (tok/s)", [
-            ("LocalSpark Mode B", pf32_b, f"{pf32_b:,.0f} ({mb['lil_bench']['prefill']['32k']['ttft_s']:.2f}s)", "url(#cEm)", "#6ee7b7"),
-            ("LocalSpark Mode A", pf32_a, f"{pf32_a:,.0f} ({ma['lil_bench']['prefill']['32k']['ttft_s']:.2f}s)", "url(#cCy)", "#7dd3fc"),
-            ("jcartu/WARMIND 600W", pf32_j, f"{pf32_j:,.0f} ({jc['prefill']['32k']['ttft_s']:.2f}s)", "url(#cAm)", "#fcd34d"),
-            ("eidonix (BF16 GDP*)", pf32_e, f"{pf32_e:,.0f} ({ei['prefill']['32k']['ttft_s']:.2f}s)", "#475569", "#94a3b8"),
-        ], 38000.0),
-        ("Prefill 128K (tok/s)", [
-            ("LocalSpark Mode B", pf128_b, f"{pf128_b:,.0f} ({mb['lil_bench']['prefill']['128k']['ttft_s']:.2f}s)", "url(#cEm)", "#6ee7b7"),
-            ("LocalSpark Mode A", pf128_a, f"{pf128_a:,.0f} ({ma['lil_bench']['prefill']['128k']['ttft_s']:.2f}s)", "url(#cCy)", "#7dd3fc"),
-            ("jcartu/WARMIND 600W", pf128_j, f"{pf128_j:,.0f} ({jc['prefill']['128k']['ttft_s']:.2f}s)", "url(#cAm)", "#fcd34d"),
-            ("eidonix (BF16 GDP*)", pf128_e, f"{pf128_e:,.0f} ({ei['prefill']['128k']['ttft_s']:.2f}s)", "#475569", "#94a3b8"),
-        ], 38000.0),
+        ("Decode C16 @ 0K (tok/s)", [
+            ("Mode B + PR Stack", c16_0_s, f"{c16_0_s:,.1f} (+{st_cmp['cells']['c16_0k']['delta_pct']:.2f}%)", "url(#cEm)", "#6ee7b7"),
+            ("jcartu/WARMIND 600W", c16_0_j, f"{c16_0_j:,.1f} (NODE)", "url(#cAm)", "#fcd34d"),
+            ("Mode B (Unstacked)", c16_0_b, f"{c16_0_b:,.1f}", "url(#cCy)", "#7dd3fc"),
+        ], 3300.0),
+        ("Decode C16 @ 128K (tok/s)", [
+            ("Mode B + PR Stack", c16_128_s, f"{c16_128_s:,.1f} (+{c16_128_vs_j:.2f}%)", "url(#cEm)", "#6ee7b7"),
+            ("jcartu/WARMIND 600W", c16_128_j, f"{c16_128_j:,.1f} (NODE)", "url(#cAm)", "#fcd34d"),
+            ("Mode B (Unstacked)", c16_128_b, f"{c16_128_b:,.1f}", "url(#cCy)", "#7dd3fc"),
+        ], 3000.0),
+        ("Cold Prefill 32K (tok/s)", [
+            ("Mode B (Unstacked)", pf32_b, f"{pf32_b:,.0f} ({mb['lil_bench']['prefill']['32k']['ttft_s']:.3f}s)", "url(#cCy)", "#7dd3fc"),
+            ("Mode B + PR Stack", pf32_s, f"{pf32_s:,.0f} ({ms['lil_bench']['prefill']['32k']['ttft_s']:.3f}s)", "url(#cEm)", "#6ee7b7"),
+            ("jcartu/WARMIND 600W", pf32_j, f"{pf32_j:,.0f} ({jc['prefill']['32k']['ttft_s']:.3f}s)", "url(#cAm)", "#fcd34d"),
+        ], 39000.0),
     ]
     left_top_svg = []
-    bx0, bw = 148.0, 290.0
-    y_cur = 12
+    bx0, bw = 148.0, 272.0
+    y_cur = 11
     for title, items, denom in cmp_rows:
-        left_top_svg.append(f'<text x="4" y="{y_cur}" fill="#94a3b8" font-size="9.6" font-weight="800">{title.upper()}</text>')
-        y_cur += 7
+        left_top_svg.append(f'<text x="4" y="{y_cur}" fill="#94a3b8" font-size="9.2" font-weight="800">{title.upper()}</text>')
+        y_cur += 6
         for lbl, val, val_txt, fill, tcol in items:
             w = (val / denom) * bw
-            left_top_svg.append(f'<text x="4" y="{y_cur+11}" fill="{tcol}" font-size="9.5" font-weight="700" font-family="monospace">{lbl}</text>')
-            left_top_svg.append(f'<rect x="{bx0}" y="{y_cur+2}" width="{w:.1f}" height="11" rx="3" fill="{fill}"/>')
-            left_top_svg.append(f'<text x="{bx0+w+6:.1f}" y="{y_cur+11}" fill="{tcol}" font-size="9.5" font-weight="800" font-family="monospace">{val_txt}</text>')
-            y_cur += 16.5
-        y_cur += 10
+            left_top_svg.append(f'<text x="4" y="{y_cur+10.5}" fill="{tcol}" font-size="9.3" font-weight="700" font-family="monospace">{lbl}</text>')
+            left_top_svg.append(f'<rect x="{bx0}" y="{y_cur+2}" width="{w:.1f}" height="10" rx="3" fill="{fill}"/>')
+            left_top_svg.append(f'<text x="{bx0+w+6:.1f}" y="{y_cur+10.5}" fill="{tcol}" font-size="9.3" font-weight="800" font-family="monospace">{val_txt}</text>')
+            y_cur += 15.0
+        y_cur += 11
 
-    # Left bottom: Key 600W decode cells + Live KV Pool comparison table SVG
+    # Left bottom: Full 12-row apples-to-apples 600 W T=1.0 table (Live KV + all 11 lil-bench cells)
+    def dcell(pct: float) -> tuple[str, str]:
+        return (f"{pct:+.2f}%", "w" if pct > 0 else "l")
+
     dec_rows = [
-        ("Live KV Pool (non-DCP2)", f"{mb['startup']['kv_tokens']/1e6:.2f}M", f"{ma['startup']['kv_tokens']/1e6:.2f}M", f"{jc['kv_tokens']/1e6:.2f}M", "18.37M†", f"+{kv_vs_j:.1f}% vs jcartu"),
-        ("C1 @ 0K (tok/s)", f"{mb['lil_bench']['decode']['c1_0k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_0k']['tok_per_s']:.1f}", f"{jc['decode']['c1_0k']['tok_per_s']:.1f}", "—", "Mode B +11.0 vs A"),
-        ("C1 @ 64K (tok/s)", f"{mb['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f}", f"{jc['decode']['c1_64k']['tok_per_s']:.1f}", f"{ei['decode_32k_t0']['c1']:.1f}*", "Mode A #1 (439.4)"),
-        ("C1 @ 128K (tok/s)", f"{mb['lil_bench']['decode']['c1_128k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_128k']['tok_per_s']:.1f}", f"{jc['decode']['c1_128k']['tok_per_s']:.1f}", "—", "Mode A AL 2.036"),
-        ("C8 @ 0K (tok/s)", f"{mb['lil_bench']['decode']['c8_0k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c8_0k']['tok_per_s']:,.1f}", f"{jc['decode']['c8_0k']['tok_per_s']:,.1f}", f"{ei['decode_32k_t0']['c8']:,.1f}*", "+40.9% vs eidonix"),
-        ("C8 @ 128K (tok/s)", f"{mb['lil_bench']['decode']['c8_128k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c8_128k']['tok_per_s']:,.1f}", f"{jc['decode']['c8_128k']['tok_per_s']:,.1f}", "—", "Tie (1,495.6 vs .2)"),
-        ("C16 @ 0K (tok/s)", f"{mb['lil_bench']['decode']['c16_0k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c16_0k']['tok_per_s']:,.1f}", f"{jc['decode']['c16_0k']['tok_per_s']:,.1f}", f"{ei['decode_32k_t0']['c16']:,.1f}*", "+38.5% vs eidonix"),
-        ("C16 @ 64K (tok/s)", f"{mb['lil_bench']['decode']['c16_64k']['tok_per_s']:,.1f}", "N/A‡", f"{jc['decode']['c16_64k']['tok_per_s']:,.1f}", "—", "Mode B clean pass"),
-        ("C16 @ 128K (tok/s)", f"{mb['lil_bench']['decode']['c16_128k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c16_128k']['tok_per_s']:,.1f}", f"{jc['decode']['c16_128k']['tok_per_s']:,.1f}", "—", "Mode B +75.5 vs A"),
+        ("Live KV Pool (non-DCP2)", f"{ms['startup']['kv_tokens']/1e6:.2f}M", f"{mb['startup']['kv_tokens']/1e6:.2f}M", f"{ma['startup']['kv_tokens']/1e6:.2f}M", f"{jc['kv_tokens']/1e6:.2f}M", f"+{kv_s_vs_j:.2f}%", "w"),
+        ("Prefill 32K (tok/s)", f"{pf32_s:,.0f}", f"{pf32_b:,.0f}", f"{pf32_a:,.0f}", f"{pf32_j:,.0f}", *dcell(st_cmp["cells"]["prefill_32k"]["delta_pct"])),
+        ("Prefill 128K (tok/s)", f"{pf128_s:,.0f}", f"{pf128_b:,.0f}", f"{pf128_a:,.0f}", f"{pf128_j:,.0f}", *dcell(st_cmp["cells"]["prefill_128k"]["delta_pct"])),
+        ("C1 @ 0K (tok/s)", f"{ms['lil_bench']['decode']['c1_0k']['tok_per_s']:.1f}", f"{mb['lil_bench']['decode']['c1_0k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_0k']['tok_per_s']:.1f}", f"{jc['decode']['c1_0k']['tok_per_s']:.1f}", *dcell(st_cmp["cells"]["c1_0k"]["delta_pct"])),
+        ("C1 @ 64K (tok/s)", f"{ms['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f}", f"{mb['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f}", f"{jc['decode']['c1_64k']['tok_per_s']:.1f}", *dcell(st_cmp["cells"]["c1_64k"]["delta_pct"])),
+        ("C1 @ 128K (tok/s)", f"{ms['lil_bench']['decode']['c1_128k']['tok_per_s']:.1f}", f"{mb['lil_bench']['decode']['c1_128k']['tok_per_s']:.1f}", f"{ma['lil_bench']['decode']['c1_128k']['tok_per_s']:.1f}", f"{jc['decode']['c1_128k']['tok_per_s']:.1f}", *dcell(st_cmp["cells"]["c1_128k"]["delta_pct"])),
+        ("C8 @ 0K (tok/s)", f"{ms['lil_bench']['decode']['c8_0k']['tok_per_s']:,.1f}", f"{mb['lil_bench']['decode']['c8_0k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c8_0k']['tok_per_s']:,.1f}", f"{jc['decode']['c8_0k']['tok_per_s']:,.1f}", *dcell(st_cmp["cells"]["c8_0k"]["delta_pct"])),
+        ("C8 @ 64K (tok/s)", f"{ms['lil_bench']['decode']['c8_64k']['tok_per_s']:,.1f}", f"{mb['lil_bench']['decode']['c8_64k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c8_64k']['tok_per_s']:,.1f}", f"{jc['decode']['c8_64k']['tok_per_s']:,.1f}", *dcell(st_cmp["cells"]["c8_64k"]["delta_pct"])),
+        ("C8 @ 128K (tok/s)", f"{ms['lil_bench']['decode']['c8_128k']['tok_per_s']:,.1f}", f"{mb['lil_bench']['decode']['c8_128k']['tok_per_s']:,.1f}", f"{ma['lil_bench']['decode']['c8_128k']['tok_per_s']:,.1f}", f"{jc['decode']['c8_128k']['tok_per_s']:,.1f}", *dcell(st_cmp["cells"]["c8_128k"]["delta_pct"])),
+        ("C16 @ 0K (tok/s)", f"{c16_0_s:,.1f}", f"{c16_0_b:,.1f}", f"{ma['lil_bench']['decode']['c16_0k']['tok_per_s']:,.1f}", f"{c16_0_j:,.1f}", *dcell(st_cmp["cells"]["c16_0k"]["delta_pct"])),
+        ("C16 @ 64K (tok/s)", f"{c16_64_s:,.1f}", f"{mb['lil_bench']['decode']['c16_64k']['tok_per_s']:,.1f}", "N/A*", f"{jc['decode']['c16_64k']['tok_per_s']:,.1f}", *dcell(st_cmp["cells"]["c16_64k"]["delta_pct"])),
+        ("C16 @ 128K (tok/s)", f"{c16_128_s:,.1f}", f"{c16_128_b:,.1f}", f"{ma['lil_bench']['decode']['c16_128k']['tok_per_s']:,.1f}", f"{c16_128_j:,.1f}", *dcell(c16_128_vs_j)),
     ]
     tbl_rows_html = []
-    for lbl, vb, va, vj, ve, note in dec_rows:
+    for lbl, vs, vb, va, vj, dtxt, dcls in dec_rows:
         tbl_rows_html.append(
-            f"<tr><td>{lbl}</td><td class='g'>{vb}</td><td class='c'>{va}</td><td class='a'>{vj}</td><td class='m'>{ve}</td><td class='n'>{note}</td></tr>"
+            f"<tr><td>{lbl}</td><td class='g'>{vs}</td><td class='c'>{vb}</td><td class='m'>{va}</td><td class='a'>{vj}</td><td class='{dcls}'>{dtxt}</td></tr>"
         )
 
-    # Right panel: 5-run Tetris coding-peak (mean, median, best, median 1s peak, best 1s peak) across BOTH modes & overlays
+    # Right panel top: 5-run Tetris coding-peak across all 3 600 W builds (6 groups x 5 runs = 30 runs)
+    ts_def = ms["tetris_coding_peak"]["thinking_default"]
+    ts_none = ms["tetris_coding_peak"]["reasoning_none"]
     tb_def = mb["tetris_coding_peak"]["thinking_default"]
     tb_none = mb["tetris_coding_peak"]["reasoning_none"]
     ta_def = ma["tetris_coding_peak"]["thinking_default"]
@@ -742,90 +766,109 @@ def render_600w_and_tetris(data: dict) -> None:
 
     tetris_groups = [
         ("Mode B · reasoning_none", tb_none, "#34d399", "#a7f3d0", "url(#cEm)"),
+        ("Mode B + Stack · reasoning_none", ts_none, "#2dd4bf", "#99f6e4", "url(#cTe)"),
         ("Mode A · reasoning_none", ta_none, "#38bdf8", "#bae6fd", "url(#cCy)"),
         ("Mode A · default think", ta_def, "#a78bfa", "#ddd6fe", "url(#cPu)"),
+        ("Mode B + Stack · default think", ts_def, "#10b981", "#6ee7b7", "url(#cEm)"),
         ("Mode B · default think", tb_def, "#fbbf24", "#fde68a", "url(#cAm)"),
     ]
     tet_svg = []
-    tx0, tw, tmax = 12.0, 418.0, 820.0
-    # grid lines for Tetris tok/s
+    tx0, tw, tmax = 10.0, 412.0, 820.0
     for gv in [0, 200, 400, 500, 600, 700, 800]:
         xx = tx0 + (gv / tmax) * tw
-        tet_svg.append(f'<line x1="{xx:.1f}" y1="16" x2="{xx:.1f}" y2="348" stroke="rgba(148,163,184,0.13)" stroke-dasharray="3 3"/>')
-        tet_svg.append(f'<text x="{xx:.1f}" y="11" text-anchor="middle" fill="#64748b" font-size="9.0" font-family="monospace">{gv}</text>')
+        tet_svg.append(f'<line x1="{xx:.1f}" y1="14" x2="{xx:.1f}" y2="386" stroke="rgba(148,163,184,0.13)" stroke-dasharray="3 3"/>')
+        tet_svg.append(f'<text x="{xx:.1f}" y="10" text-anchor="middle" fill="#64748b" font-size="8.8" font-family="monospace">{gv}</text>')
 
     for idx, (lbl, obj, col, lcol, grad) in enumerate(tetris_groups):
         s = obj["summary"]
         runs = obj["runs"]
-        y = 24 + idx * 82
+        y = 21 + idx * 61
         if idx > 0:
-            tet_svg.append(f'<line x1="6" y1="{y-7}" x2="544" y2="{y-7}" stroke="rgba(148,163,184,0.16)"/>')
-        tet_svg.append(f'<text x="{tx0}" y="{y+8}" fill="{lcol}" font-size="10.8" font-weight="800">{lbl}</text>')
-        tet_svg.append(f'<text x="542" y="{y+8}" text-anchor="end" fill="#cbd5e1" font-size="9.2" font-family="monospace">mean {r1(s["avg_mean_tok_s"])} · med {r1(s["avg_median_tok_s"])} · best {r1(s["avg_best_tok_s"])} · 1s {r1(s["peak_1s_best_tok_s"])}</text>')
+            tet_svg.append(f'<line x1="6" y1="{y-6}" x2="544" y2="{y-6}" stroke="rgba(148,163,184,0.14)"/>')
+        tet_svg.append(f'<text x="{tx0}" y="{y+7}" fill="{lcol}" font-size="10.1" font-weight="800">{lbl}</text>')
+        tet_svg.append(f'<text x="542" y="{y+7}" text-anchor="end" fill="#cbd5e1" font-size="8.7" font-family="monospace">med {r1(s["avg_median_tok_s"])} · best {r1(s["avg_best_tok_s"])} · 1s med {r1(s["peak_1s_median_tok_s"])} / {r1(s["peak_1s_best_tok_s"])}</text>')
 
-        # Bar 1: Sustained Median (solid) + Best (translucent extension)
         w_med = (s["avg_median_tok_s"] / tmax) * tw
         w_best = (s["avg_best_tok_s"] / tmax) * tw
-        tet_svg.append(f'<rect x="{tx0}" y="{y+16}" width="{w_best:.1f}" height="14" rx="4" fill="{col}" opacity="0.28"/>')
-        tet_svg.append(f'<rect x="{tx0}" y="{y+16}" width="{w_med:.1f}" height="14" rx="4" fill="{grad}"/>')
+        tet_svg.append(f'<rect x="{tx0}" y="{y+13}" width="{w_best:.1f}" height="12.5" rx="3.5" fill="{col}" opacity="0.28"/>')
+        tet_svg.append(f'<rect x="{tx0}" y="{y+13}" width="{w_med:.1f}" height="12.5" rx="3.5" fill="{grad}"/>')
         for r in runs:
             rx = tx0 + (r["avg_tok_s"] / tmax) * tw
-            tet_svg.append(f'<circle cx="{rx:.1f}" cy="{y+23}" r="2.6" fill="#ffffff" stroke="{col}" stroke-width="1.2"/>')
-        tet_svg.append(f'<text x="{tx0+w_best+8:.1f}" y="{y+26.5}" fill="#f8fafc" font-size="9.3" font-weight="800" font-family="monospace">Med {r1(s["avg_median_tok_s"])} / Best {r1(s["avg_best_tok_s"])}</text>')
+            tet_svg.append(f'<circle cx="{rx:.1f}" cy="{y+19.2}" r="2.3" fill="#ffffff" stroke="{col}" stroke-width="1.1"/>')
+        tet_svg.append(f'<text x="{tx0+w_best+7:.1f}" y="{y+22.4}" fill="#f8fafc" font-size="8.9" font-weight="800" font-family="monospace">{r1(s["avg_median_tok_s"])} / {r1(s["avg_best_tok_s"])}</text>')
 
-        # Bar 2: 1s Peak Median + 1s Peak Best (label ALWAYS sits cleanly to the right with zero dot overlap)
         w_pmed = (s["peak_1s_median_tok_s"] / tmax) * tw
         w_pbest = (s["peak_1s_best_tok_s"] / tmax) * tw
-        tet_svg.append(f'<rect x="{tx0}" y="{y+36}" width="{w_pbest:.1f}" height="11" rx="3" fill="{col}" opacity="0.24" stroke="{col}" stroke-width="0.9"/>')
-        tet_svg.append(f'<rect x="{tx0}" y="{y+36}" width="{w_pmed:.1f}" height="11" rx="3" fill="{col}" opacity="0.65"/>')
+        tet_svg.append(f'<rect x="{tx0}" y="{y+30}" width="{w_pbest:.1f}" height="9.5" rx="3" fill="{col}" opacity="0.24" stroke="{col}" stroke-width="0.9"/>')
+        tet_svg.append(f'<rect x="{tx0}" y="{y+30}" width="{w_pmed:.1f}" height="9.5" rx="3" fill="{col}" opacity="0.65"/>')
         for r in runs:
             rx = tx0 + (r["peak_1s_tok_s"] / tmax) * tw
-            tet_svg.append(f'<circle cx="{rx:.1f}" cy="{y+41.5}" r="2.3" fill="{lcol}" stroke="#0b1120" stroke-width="0.8"/>')
-        tet_svg.append(f'<text x="{tx0+w_pbest+8:.1f}" y="{y+44.8}" fill="{lcol}" font-size="9.3" font-weight="800" font-family="monospace">1s Peak: {r1(s["peak_1s_best_tok_s"])}</text>')
+            tet_svg.append(f'<circle cx="{rx:.1f}" cy="{y+34.8}" r="2.0" fill="{lcol}" stroke="#0b1120" stroke-width="0.8"/>')
+        tet_svg.append(f'<text x="{tx0+w_pbest+7:.1f}" y="{y+38.0}" fill="{lcol}" font-size="8.9" font-weight="800" font-family="monospace">1s {r1(s["peak_1s_best_tok_s"])}</text>')
 
-        stops = sum(1 for r in runs if r["finish_reason"] == "stop")
-        tet_svg.append(f'<text x="{tx0}" y="{y+62}" fill="#64748b" font-size="8.7" font-family="monospace">5 runs: min {r1(s["avg_min_tok_s"])} · 1s med {r1(s["peak_1s_median_tok_s"])} · complete stop={stops}/5 (8192 cap)</text>')
+    # Right panel bottom: Stacked PR stack per-graph latency deltas vs unstacked Mode B 600 W
+    lat_chips = [
+        ("b16_w8", st_lat["b16_w8"], True),
+        ("b8_w4", st_lat["b8_w4"], True),
+        ("b8_w8", st_lat["b8_w8"], True),
+        ("b16_w2", st_lat["b16_w2"], True),
+        ("b8_w2", st_lat["b8_w2"], True),
+        ("b1_w1", st_lat["b1_w1"], True),
+    ]
+    chip_html = []
+    for bk, info, is_win in lat_chips:
+        chip_html.append(
+            f"<div class='lchip'><div class='lc-k'>{bk}</div><div class='lc-d'>{info['delta_us']:+.0f} µs</div><div class='lc-m'>{info['stacked_ms']:.2f}/{info['unstacked_mode_b_600w_ms']:.2f}ms</div></div>"
+        )
 
     html = f"""<!doctype html><html><head><meta charset="utf-8"><style>{BASE_CSS}
-    body {{ width: 1280px; height: 790px; overflow: hidden; }}
+    body {{ width: 1280px; height: 878px; overflow: hidden; }}
     .grid2 {{ display: grid; grid-template-columns: 1.07fr 1fr; gap: 14px; flex: 1; }}
-    table.cmp {{ width: 100%; border-collapse: collapse; font-size: 9.7px; font-family: 'JetBrains Mono', monospace; margin-top: 6px; }}
-    table.cmp th {{ text-align: right; color: #94a3b8; font-size: 8.8px; text-transform: uppercase; padding: 3px 5px; border-bottom: 1px solid rgba(148,163,184,0.22); }}
+    table.cmp {{ width: 100%; border-collapse: collapse; font-size: 9.5px; font-family: 'JetBrains Mono', monospace; margin-top: 6px; }}
+    table.cmp th {{ text-align: right; color: #94a3b8; font-size: 8.6px; text-transform: uppercase; padding: 3px 5px; border-bottom: 1px solid rgba(148,163,184,0.22); }}
     table.cmp th:first-child {{ text-align: left; }}
-    table.cmp td {{ text-align: right; padding: 3.8px 5px; border-bottom: 1px solid rgba(148,163,184,0.09); color: #cbd5e1; }}
+    table.cmp td {{ text-align: right; padding: 3.4px 5px; border-bottom: 1px solid rgba(148,163,184,0.09); color: #cbd5e1; }}
     table.cmp td:first-child {{ text-align: left; color: #e2e8f0; font-weight: 700; font-family: 'Inter', sans-serif; }}
     table.cmp td.g {{ color: #6ee7b7; font-weight: 800; }}
     table.cmp td.c {{ color: #7dd3fc; font-weight: 700; }}
     table.cmp td.a {{ color: #fcd34d; }}
     table.cmp td.m {{ color: #94a3b8; }}
-    table.cmp td.n {{ color: #94a3b8; font-family: 'Inter', sans-serif; font-size: 9.1px; }}
-    .fn-note {{ font-size: 9.1px; color: #94a3b8; margin-top: 6px; line-height: 1.38; }}
+    table.cmp td.w {{ color: #34d399; font-weight: 800; }}
+    table.cmp td.l {{ color: #94a3b8; }}
+    .fn-note {{ font-size: 8.9px; color: #94a3b8; margin-top: 6px; line-height: 1.38; }}
+    .lat-box {{ border-top: 1px solid rgba(148,163,184,0.16); padding-top: 9px; margin-top: 6px; }}
+    .lat-grid {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 6px; }}
+    .lchip {{ background: rgba(11,17,32,0.85); border: 1px solid rgba(52,211,153,0.32); border-radius: 8px; padding: 5px 6px; text-align: center; }}
+    .lchip .lc-k {{ font-size: 9.0px; font-weight: 800; color: #cbd5e1; font-family: monospace; }}
+    .lchip .lc-d {{ font-size: 11.4px; font-weight: 800; color: #34d399; font-family: monospace; margin-top: 1px; }}
+    .lchip .lc-m {{ font-size: 7.7px; color: #94a3b8; font-family: monospace; margin-top: 1px; }}
     </style></head><body><div class="canvas">
       <div class="header">
         <div class="title-block">
-          <h1>600 W SM120 TP2 Performance &amp; 5-Run Tetris Coding-Peak (T=1.0)</h1>
-          <div class="sub">2x RTX PRO 6000 Blackwell Workstation (600 W, GPU clocks ok) · LocalSpark Mode B &amp; Mode A vs jcartu/WARMIND &amp; eidonix SM120 TP2</div>
+          <h1>600 W SM120 TP2 Performance, Stacked SM120 PRs &amp; 5-Run Tetris Peak (T=1.0)</h1>
+          <div class="sub">2x RTX PRO 6000 Blackwell Workstation (600 W, GPU clocks ok) · LocalSpark Mode B + Open SM120 PR Stack vs Unstacked Mode B/A &amp; jcartu/WARMIND</div>
         </div>
-        <div class="badge green">35,221 tok/s 32K Prefill · 12.47M KV · 788.2 tok/s 1s Peak</div>
+        <div class="badge green">Mode B + Stack: {st_cmp['wins']}/{st_cmp['total']} vs jcartu · 2,968.7 C16 · 12.51M KV</div>
       </div>
 
       <div class="kpi-strip">
-        <div class="kpi"><div class="k-lbl">32K / 128K Prefill (600 W)</div><div class="k-val">{pf32_b:,.0f} / {pf128_b:,.0f}</div><div class="k-sub">+{p32_vs_j:.1f}% / +{p128_vs_j:.1f}% vs jcartu 600 W (0.93s / 4.03s)</div></div>
-        <div class="kpi"><div class="k-lbl">Live TP2 KV Capacity</div><div class="k-val c">12.47M tok</div><div class="k-sub">+{kv_vs_j:.1f}% vs jcartu 10.10M (Mode B W=256)</div></div>
-        <div class="kpi"><div class="k-lbl">C1 64K Decode (600 W)</div><div class="k-val">{ma['lil_bench']['decode']['c1_64k']['tok_per_s']:.1f} tok/s</div><div class="k-sub">mode_a_d7 edges jcartu 439.0 · AL 2.061</div></div>
-        <div class="kpi"><div class="k-lbl">Tetris 1s Burst Peak</div><div class="k-val p">788.2 / 758.2</div><div class="k-sub">Mode A / Mode B (reasoning_none, T=1.0)</div></div>
+        <div class="kpi"><div class="k-lbl">C16 Decode Peak (600 W)</div><div class="k-val">{c16_0_s:,.1f} tok/s</div><div class="k-sub">Wins all C16 &amp; C8 64K/128K (+{c16_128_vs_j:.2f}% @ 128K)</div></div>
+        <div class="kpi"><div class="k-lbl">32K / 128K Prefill (600 W)</div><div class="k-val c">{pf32_b:,.0f} / {pf128_b:,.0f}</div><div class="k-sub">+{p32_vs_j:.1f}% / +{p128_vs_j:.1f}% vs jcartu · Stack 35,035/32,356</div></div>
+        <div class="kpi"><div class="k-lbl">Live TP2 KV Capacity</div><div class="k-val">12.51M tok</div><div class="k-sub">+{kv_s_vs_j:.2f}% vs jcartu 10.10M (Mode B + BF12)</div></div>
+        <div class="kpi"><div class="k-lbl">Batched Latency &amp; Tetris</div><div class="k-val p">-1.25 ms / 788.2</div><div class="k-sub">b16_w8 -1,249 µs · b8_w4 -1,193 µs · 788.2 1s</div></div>
       </div>
 
       <div class="grid2">
         <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
           <div>
             <div class="card-title">
-              <span>600 W Cold Prefill &amp; SM120 TP2 Comparison</span>
-              <span class="pill">Mode B #1 Prefill &amp; Non-DCP2 KV</span>
+              <span>600 W Head-to-Head: Mode B + PR Stack vs jcartu</span>
+              <span class="pill">Wins 7/11 Cells · +23.8% KV</span>
             </div>
-            <svg viewBox="0 0 580 174" style="width:100%;height:174px;">
+            <svg viewBox="0 0 580 192" style="width:100%;height:192px;">
               <defs>
                 <linearGradient id="cEm" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#059669"/><stop offset="100%" stop-color="#34d399"/></linearGradient>
+                <linearGradient id="cTe" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0d9488"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient>
                 <linearGradient id="cCy" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
                 <linearGradient id="cAm" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient>
                 <linearGradient id="cPu" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#7c3aed"/><stop offset="100%" stop-color="#c4b5fd"/></linearGradient>
@@ -833,41 +876,46 @@ def render_600w_and_tetris(data: dict) -> None:
               {"".join(left_top_svg)}
             </svg>
             <table class="cmp">
-              <thead><tr><th>Metric (2× RTX PRO 6000)</th><th>Mode B</th><th>Mode A</th><th>jcartu</th><th>eidonix</th><th>Note</th></tr></thead>
+              <thead><tr><th>Metric (2× RTX PRO 6000, 600 W)</th><th>B+Stack</th><th>Mode B</th><th>Mode A</th><th>jcartu</th><th>B+Stk vs jc</th></tr></thead>
               <tbody>{"".join(tbl_rows_html)}</tbody>
             </table>
           </div>
-          <div class="fn-note">*eidonix gb202-tp2 uses native BF16 GDP + DCP2 KV sharding (†18.37M) measured at 32K ctx, T=0.0. ‡Mode A 600W C16 @ 64K logged an invalid sample (-3.0). jcartu receipt aDTahWJu27W6 runs PCIe NODE (-0.71 ms/rd vs cross-I/O-die GPUs 1,4).</div>
+          <div class="fn-note">Mode B+Stack combines Mode B W=256 + 9 open SM120 PR features (BF12 lm_head, grouped FP8 DSA, direct QSA, multi-M split-K, PDL, fused LN+MXFP8, VP sampling, KV-only MTP absorb) across cross-I/O-die GPUs 1,4 vs jcartu NODE PCIe (aDTahWJu27W6). *Mode A 600W C16 @ 64K logged invalid (-3.0). Ref: eidonix BF16 GDP+DCP2 (T=0, 32K) hits 18,518 prefill / 1,978.6 C16.</div>
         </div>
 
         <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;">
           <div>
             <div class="card-title">
-              <span>5-Run Tetris Coding-Peak @ 600 W (T=1.0)</span>
+              <span>5-Run Tetris Coding-Peak @ 600 W (30 Runs, T=1.0)</span>
               <span class="pill purple">Both Thinking Modes · Median &amp; Best</span>
             </div>
-            <svg viewBox="0 0 548 358" style="width:100%;height:358px;">
+            <svg viewBox="0 0 548 390" style="width:100%;height:390px;">
               {"".join(tet_svg)}
             </svg>
-          </div>
-          <div>
-            <div class="legend">
+            <div class="legend" style="margin-top:2px;">
               <span><i class="sw" style="background:#34d399;"></i>Solid: Sustained Median</span>
               <span><i class="sw" style="background:rgba(52,211,153,0.35);"></i>Shaded: Best Run Avg</span>
-              <span><i class="sw" style="background:#ffffff;border:1px solid #34d399;border-radius:50%;width:8px;"></i>Individual 5-Run Points</span>
+              <span><i class="sw" style="background:#ffffff;border:1px solid #34d399;border-radius:50%;width:8px;"></i>5-Run Points</span>
               <span><i class="sw" style="background:#c4b5fd;opacity:0.7;"></i>Lower Bar: 1s Burst Peak</span>
             </div>
-            <div class="fn-note">All 20 Tetris runs (4 arms × 5 runs) executed at default T=1.0, top_p=1.0, min_p=0.005 with zero server errors. Mode B leads sustained reasoning_none (542.5 med / 559.5 best); Mode A leads default thinking (547.5 med / 573.0 best) and hits 788.2 tok/s 1s peak.</div>
+          </div>
+          <div class="lat-box">
+            <div class="card-title" style="margin-bottom:2px;">
+              <span>Stacked PR Per-Graph Savings (vs Mode B 600 W)</span>
+              <span class="pill cyan">eval_60 C=16: 2,617.5 tok/s</span>
+            </div>
+            <div class="lat-grid">{"".join(chip_html)}</div>
+            <div class="fn-note">Batched graphs drop 0.48 to 1.25 ms/round (+210 to +276 tok/s at C16); B=1 W&gt;1 adds +173/+366/+533 µs (FI#610/FI#535 small-M overhead), explaining the C1 64K/128K dip while C1 default Tetris lifts +17.5 med / +121.0 peak (459.0 / 719.2 tok/s).</div>
           </div>
         </div>
       </div>
 
       <div class="footer">
-        <span>Zero clock/thermal throttling at 600 W (GPU clocks: ok) · Both overlays preserve 100% frozen NemoChonk-Nano-95B target weights</span>
-        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Training compute donated by Lambda Labs (8x H100 SXM5)</span>
+        <span>Zero throttling at 600 W (GPU clocks: ok) · Stacked build requires separate release-gate qualification before signing</span>
+        <span>LocalSpark by Brandon M. Music / Local Inference Lab · Open PRs: aliasocracy, lukealonso, WynnD, kirillbilchenko, fernandaspets · Lambda Labs</span>
       </div>
     </div></body></html>"""
-    render_html_to_png(html, ASSETS / "nemochonk_600w_and_tetris.png", 1280, 790)
+    render_html_to_png(html, ASSETS / "nemochonk_600w_and_tetris.png", 1280, 878)
 
 
 def render_qualification_gamut(data: dict) -> None:

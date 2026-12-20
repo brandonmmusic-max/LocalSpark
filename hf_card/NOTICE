@@ -10,7 +10,8 @@ Third-party attributions:
 2. NVIDIA SoloSpec (NVIDIA NVLabs, MIT License, github.com/NVlabs/SoloSpec)
 3. Hyperflare (NVIDIA/hyperflare-inference, Apache-2.0)
 4. Local Inference Lab hyperflare-recipes and b12x / FlashInfer extensions (Apache-2.0)
-5. DeepSeek-4.1-Flash-1017-BRRR (Copyright 2026 Fraser Price, Apache-2.0,
+5. Fraser Price, SM120 persistent post-attention decode kernel architecture and
+   vocabulary-parallel speculative sampling (Copyright 2026 Fraser Price, Apache-2.0,
    https://huggingface.co/fraserprice/DeepSeek-4.1-Flash-1017-BRRR, revision e23ec13ccbe2):
    post-attention persistent SM120 decode megakernel architecture (src/brrr/kernels/decoder.cu),
    rewritten in CuTe DSL and extended in b12x (local-inference-lab/flashinfer), and

@@ -6,11 +6,11 @@ and soft top-k Verifier Prediction Carry embedding blending with mask id 128799.
 """
 
 from __future__ import annotations
-import os
 
 import importlib.util
-from pathlib import Path
+import os
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -28,6 +28,8 @@ SOLOSPEC_LOSS_PATH = Path(
 
 
 def _load_reference_loss_module():
+    if not SOLOSPEC_LOSS_PATH.is_file():
+        pytest.skip("SoloSpec loss reference not found; set SOLOSPEC_REF_LOSS to loss.py")
     spec = importlib.util.spec_from_file_location("ref_solospec_loss", SOLOSPEC_LOSS_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -69,7 +71,7 @@ def test_exact_parity_with_solospec_loss_py_fp32_and_bf16():
 
         greedy, n_accept, bonus = slc.accept_greedy(proposal, verify)
         remaining = torch.tensor([64, 3, 1, 20], dtype=torch.long)
-        kept, active, finished = slc.block_boundaries(
+        _, active, _ = slc.block_boundaries(
             proposal, n_accept, bonus, remaining, eos_id=1
         )
         teacher, targets = slc.align_verifier_targets(verify, greedy)

@@ -1,0 +1,60 @@
+name: CPU CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 1 || 0 }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install CPU dependencies
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy safetensors pytest ruff
+
+      - name: Check syntax and fatal errors
+        run: ruff check --select E9,F63,F7,F82 training/ kernels/
+
+      - name: Lint changed Python files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff --name-only --diff-filter=ACMR -z "origin/${BASE_REF}...HEAD" -- '*.py' |
+            xargs -0 -r ruff check --
+
+      - name: GlobalKVTap reference self-test
+        run: CUDA_VISIBLE_DEVICES= python3 training/global_kv_tap_reference.py
+
+      - name: Run CPU tests
+        run: >-
+          python3 -m pytest -q -rs --durations=5
+          training/tests/ kernels/tests/ training/test_eval_localspark_al.py
+          --ignore-glob='*_cuda.py'

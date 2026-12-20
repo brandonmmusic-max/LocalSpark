@@ -7,20 +7,20 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
-
 from hyperflare_recipes.components.litetree_solodspark import (
     DEFAULT_COST_OPTIMAL_WIDTHS,
     DEFAULT_SM120_TP4_COST_MS,
     DraftTreeBatch,
     LiteTreeWeights,
     PreparedLiteTreeScorer,
+    TreeVerificationResult,
     build_best_first_trees_batched,
     build_markov_coupled_shortlists,
     hedge_scores_batched,
@@ -37,11 +37,11 @@ from hyperflare_recipes.components.prediction_carry import (
     extract_topk_carry_from_logits,
 )
 from hyperflare_recipes.components.rotary import CompressedRotary as Rotary
-from hyperflare_recipes.components.speculation import PreparedSpeculativeCommit, SpeculativeRngState
-from hyperflare_recipes.components.window_indices import (
-    OnePassWindowLayout,
-    PreparedWindowIndices,
+from hyperflare_recipes.components.speculation import (
+    PreparedSpeculativeCommit,
+    SpeculativeRngState,
 )
+from hyperflare_recipes.components.window_indices import OnePassWindowLayout
 from hyperflare_recipes.recipes.deepseek41.attention import (
     AttentionIndices,
     OnePassMLALoRA,
@@ -55,22 +55,17 @@ from hyperflare_recipes.recipes.deepseek41.decoder import (
     Scratch,
     _apply_pvd_pool_k6_routing,
 )
-from hyperflare_recipes.components.dspark import PreparedContext
 from hyperflare_recipes.recipes.deepseek41.dspark import (
     GlobalKVIndexState,
-    PreparedDraft,
     PreparedGlobalKVTap,
     dequantize_dsv41_global_kv_cpu,
 )
 from hyperflare_recipes.recipes.deepseek41.engram import (
-    PreparedEngram,
     _build_tree_engram_history_kernel,
 )
 from hyperflare_recipes.recipes.deepseek41.pool import ContinuationPool
 from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 from hyperflare_recipes.recipes.deepseek41.solodspark import (
-    ONEPASS_TOTAL_ROWS,
-    ONEPASS_VERIFY_ROWS,
     OnePassTreeState,
     PreparedSoloDSparkHeliosRound,
     PreparedSoloSpecOnePassHeliosRound,
@@ -90,12 +85,12 @@ from hyperflare_recipes.recipes.deepseek41.solospec_weights import (
     load_mtp_merged_overrides,
 )
 from hyperflare_recipes.recipes.deepseek41.weights import (
-    DSparkWeights,
     DeepSeekWeightLoader,
+    DSparkWeights,
     ModelConfig,
     ModelWeights,
 )
-from ignition.components.sampling import CompletionOutputs, DeviceRequestState
+from ignition.components.sampling import DeviceRequestState
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
@@ -674,7 +669,11 @@ def test_pvd_pool_k6_and_engram_tree_and_dspark_context_commit():
     """Verify pvd_pool_k6 vs b200_train reference, tree Engram history, and path-indexed DSpark context."""
     _require_cuda()
     _add_b200_train_to_path()
-    from dsv41_onepass_lora import DSV41PVDMixedTopKRouter, PackedLayout, route_exact_sqrtsoftplus_noaux_tc
+    from dsv41_onepass_lora import (
+        DSV41PVDMixedTopKRouter,
+        PackedLayout,
+        route_exact_sqrtsoftplus_noaux_tc,
+    )
 
     device = torch.device("cuda:0")
     torch.manual_seed(77)
@@ -771,7 +770,9 @@ def test_pvd_pool_k6_and_engram_tree_and_dspark_context_commit():
     assert bool(masked[:9].all()) and not bool(masked[9:].any())
 
     # DSpark PreparedContext path-indexed commit (commits ONLY accepted tree nodes into draft windows)
-    from hyperflare_recipes.components.dspark import _mark_accepted_tree_context_slots_kernel
+    from hyperflare_recipes.components.dspark import (
+        _mark_accepted_tree_context_slots_kernel,
+    )
     from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 
     starts = torch.tensor([127], dtype=torch.int64, device=device)
@@ -962,8 +963,8 @@ def test_litetree_murmur_hedge_tree_builder_and_sampling_distribution():
     assert eos_res.emitted_tokens[0, :2].tolist() == [1, eos_id]
 
     # Verify Helios PreparedSpeculativeCommit updates DeviceRequestState + CompletionOutputs cleanly!
-    from tests.components.completion_support import completion_outputs
     from ignition.components.completion import VECTOR_TOKENS_FIELD
+    from tests.components.completion_support import completion_outputs
 
     records = torch.zeros((2, 4, VECTOR_TOKENS_FIELD + 16), dtype=torch.int64, device=device)
     completion = completion_outputs(records)
@@ -1347,7 +1348,7 @@ def test_solospec_onepass_stage2a_export_roundtrip_tp4_and_cuda_graph_round(tmp_
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        v_tree, ver_res, next_tree = op_round.run_step(
+        _v_tree, ver_res, next_tree = op_round.run_step(
             slots=slots, generations=gens, pending_tokens=pending, starts=starts,
             state_rows=srows, page_table=pt, active=active, seeds=seeds,
         )
@@ -1479,7 +1480,9 @@ def test_cli_parameters_config_and_catalog_routing(tmp_path, monkeypatch):
             _prepare_speculation_catalog(
                 mock_config,
                 speculation=object(),
-                add=lambda name, fwd, kind, batch, width, inputs, **kw: added.append((name, type(fwd), batch, width, kw)),
+                add=lambda name, fwd, kind, batch, width, inputs, added=added, **kw: added.append(
+                    (name, type(fwd), batch, width, kw)
+                ),
                 buffers={},
                 forward_inputs=("token_ids", "query_lengths"),
                 host_allocate=fake_host_alloc,
@@ -1513,7 +1516,9 @@ def test_global_kv_tap_parity_zero_vram_latency_and_backward_compat(real_two_lay
     _require_cuda()
     _add_b200_train_to_path()
     import dsv41_core
-    from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter
+    from hyperflare_recipes.components.compressed_mla import (
+        PreparedCompressedCacheWriter,
+    )
     from hyperflare_recipes.recipes.deepseek41.pool import page_bytes
 
     rw = real_two_layer_weights
@@ -1810,7 +1815,11 @@ def test_native_bf16_shared_draft_head_zero_vram_and_cli_default(tmp_path):
     """Verify LocalSpark defaults to shared BF16 head.weight with identical data_ptr() and 0 extra VRAM."""
     _require_cuda()
     from dataclasses import replace
-    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection, nvfp4_draft_head
+
+    from hyperflare_recipes.components.vocabulary import (
+        PreparedVocabularyProjection,
+        nvfp4_draft_head,
+    )
     from ignition.parameters import ParameterContext, SpeculationParameters
     from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy
 
@@ -1857,7 +1866,6 @@ def test_native_bf16_shared_draft_head_zero_vram_and_cli_default(tmp_path):
     # 2. Verify data_ptr() sharing and exact 0-byte weight VRAM delta on GPU 3!
     vocab, hidden = 1024, 5120
     target_head = persistent_copy(torch.randn((vocab, hidden), dtype=torch.bfloat16, device=device))
-    before_bytes = allocated_tensor_bytes(device)
     draft_w = DSparkWeights(
         layers=(),
         main_projection=None,
@@ -2556,17 +2564,17 @@ def test_rejected_branch_carry_fix_and_carry_disabled_block8_parity_cuda(tmp_pat
         page_table=torch.zeros((1, 4), dtype=torch.int32, device=device),
         max_query_tokens=8,
     )
-    step_kw = dict(
-        slots=torch.tensor([0], dtype=torch.int32, device=device),
-        generations=torch.tensor([1], dtype=torch.int64, device=device),
-        pending_tokens=torch.tensor([7], dtype=torch.int64, device=device),
-        starts=torch.tensor([16], dtype=torch.int64, device=device),
-        state_rows=torch.tensor([1], dtype=torch.int64, device=device),
-        page_table=torch.zeros((1, 4), dtype=torch.int32, device=device),
-        active=torch.tensor([True], dtype=torch.bool, device=device),
-        seeds=torch.tensor([555], dtype=torch.int64, device=device),
-        draft_metadata=dm8,
-    )
+    step_kw = {
+        "slots": torch.tensor([0], dtype=torch.int32, device=device),
+        "generations": torch.tensor([1], dtype=torch.int64, device=device),
+        "pending_tokens": torch.tensor([7], dtype=torch.int64, device=device),
+        "starts": torch.tensor([16], dtype=torch.int64, device=device),
+        "state_rows": torch.tensor([1], dtype=torch.int64, device=device),
+        "page_table": torch.zeros((1, 4), dtype=torch.int32, device=device),
+        "active": torch.tensor([True], dtype=torch.bool, device=device),
+        "seeds": torch.tensor([555], dtype=torch.int64, device=device),
+        "draft_metadata": dm8,
+    }
     t_eager, v_eager = round_c0.run_step(**step_kw)
     assert v_eager.carry_top8_ids is None and v_eager.carry_top8_probs is None
     g0 = torch.cuda.CUDAGraph()
@@ -2707,9 +2715,12 @@ def test_real_stage1_mtp_merged_schema_and_chain_mode_cuda(tmp_path):
     if not base_dir.is_dir() or not (stage1_merged / "mtp_merged.safetensors").is_file():
         pytest.skip("Real DeepSeek-V4.1-Flash-1214 base or Stage 1 mtp_merged artifact not present on host")
 
+    from hyperflare_recipes.recipes.deepseek41.weights import (
+        DeepSeekWeightLoader,
+        DSparkWeights,
+    )
     from ignition.parameters import ParameterContext, SpeculationParameters
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader, DSparkWeights
 
     # 1. Inspect both flat stage1_mtp_merged/ and nested stage1_localspark/ layouts with SHA-256 verification.
     for ckpt_dir in (stage1_merged, stage1_parent):
@@ -2826,7 +2837,10 @@ def _full_vocab_filtered_reference(
     token_limits: torch.Tensor | None = None,
 ) -> TreeVerificationResult:
     """Exact full-vocabulary reference applying penalties, grammar, top_k/top_p/min_p, and Gumbel-Max."""
-    from hyperflare_recipes.components.litetree_solodspark import gumbel32_cpu, _run_tree_walk_accept
+    from hyperflare_recipes.components.litetree_solodspark import (
+        _run_tree_walk_accept,
+        gumbel32_cpu,
+    )
 
     batch, nodes, vocab = full_logits.shape
     device = full_logits.device
@@ -2926,6 +2940,7 @@ def test_vp_tree_verifier_bit_exact_parity_tp4_and_filters():
     """Verify BIT-EXACT parity of 4-rank VP tree verification vs full-vocab across T, top_p, top_k, min_p, penalties."""
     _require_cuda()
     import concurrent.futures
+
     from hyperflare_recipes.components.litetree_solodspark import PreparedVPTreeVerifier
     from ignition.preparation.compilation import compile_forward
 
@@ -3047,7 +3062,7 @@ def test_vp_tree_verifier_bit_exact_parity_tp4_and_filters():
             for r in range(world)
         ]
 
-        def _run_rank(r: int):
+        def _run_rank(r: int, verifiers=verifiers, active=active, temp=temp):
             shard_logits = full_logits[:, :, r * local_v : (r + 1) * local_v].contiguous()
             return verifiers[r](
                 tree,
@@ -3118,7 +3133,10 @@ def test_vp_markov_shortlists_bit_exact_parity_tp4_fp8_and_bf16():
     """Verify exact top-20 IDs & log-probs of 4-rank VP fused sharded Markov shortlists vs full-vocab reference."""
     _require_cuda()
     import concurrent.futures
-    from hyperflare_recipes.components.litetree_solodspark import PreparedVPMarkovShortlists
+
+    from hyperflare_recipes.components.litetree_solodspark import (
+        PreparedVPMarkovShortlists,
+    )
     from hyperflare_recipes.components.markov_sampling import fp8_markov_head
     from ignition.preparation.compilation import compile_forward
 
@@ -3141,7 +3159,8 @@ def test_vp_markov_shortlists_bit_exact_parity_tp4_fp8_and_bf16():
         for b_i in range(batch):
             for d_i in range(depth):
                 base_logits[b_i, d_i, DSPARK_NOISE_TOKEN_ID] = 50.0
-                for p_idx, tok_id in enumerate((10 + d_i, 32330 + d_i, 64660 + d_i, 96990 + d_i, 500 + p_idx if False else 120000 - d_i)):
+                peaks = (10 + d_i, 32330 + d_i, 64660 + d_i, 96990 + d_i, 120000 - d_i)
+                for p_idx, tok_id in enumerate(peaks):
                     base_logits[b_i, d_i, tok_id] = 16.0 - p_idx * 0.7
         roots = torch.tensor([1234, 5678][:batch], dtype=torch.int64, device=device)
 
@@ -3189,7 +3208,9 @@ def test_vp_markov_shortlists_bit_exact_parity_tp4_fp8_and_bf16():
                 elif isinstance(full_head, torch.Tensor):
                     h_shard = full_head[r * local_v : (r + 1) * local_v].contiguous()
                 else:
-                    from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
+                    from hyperflare_recipes.components.markov_sampling import (
+                        RowScaledFP8MarkovWeight,
+                    )
 
                     h_shard = RowScaledFP8MarkovWeight(
                         full_head.values[r * local_v : (r + 1) * local_v].contiguous(),
@@ -3213,7 +3234,7 @@ def test_vp_markov_shortlists_bit_exact_parity_tp4_fp8_and_bf16():
                     )
                 )
 
-            def _run_rank(r: int):
+            def _run_rank(r: int, base_logits=base_logits, builders=builders, roots=roots, temp=temp):
                 shard_b = base_logits[:, :, r * local_v : (r + 1) * local_v].contiguous()
                 return builders[r](shard_b, roots, temperatures=temp)
 

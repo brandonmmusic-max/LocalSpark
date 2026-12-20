@@ -2627,5 +2627,57 @@
         "ms_per_graph": 26.6111
       }
     }
+  },
+  "production_qualification_v077": {
+    "lavd_c30": {
+      "exact": 30,
+      "total": 30,
+      "avg_tokens": 9350,
+      "mean_req_tok_s": 132.3
+    },
+    "estonia_c30": {
+      "pass": 30,
+      "total": 30,
+      "avg_tokens": 728,
+      "mean_req_tok_s": 111.7,
+      "wall_s": 7.4
+    },
+    "hotel_lights_c30": {
+      "exact": 30,
+      "total": 30,
+      "avg_tokens": 7676,
+      "mean_req_tok_s": 100.6
+    },
+    "agentic_c30": {
+      "pass": 240,
+      "total": 240,
+      "failed": 0,
+      "low_cases": 0,
+      "wall_s": 49.9
+    },
+    "bfcl_v4_c60_t1": {
+      "mean_pct": 82.59,
+      "stock_1214_mean_pct": 81.59,
+      "inference_errors": 0,
+      "wall_s": 414,
+      "categories": {
+        "simple_python": 92.75,
+        "multiple": 92.0,
+        "parallel": 90.5,
+        "parallel_multiple": 82.5,
+        "live_simple": 80.23,
+        "multi_turn_base": 71.0,
+        "irrelevance": 69.17
+      }
+    },
+    "vision_ocr": {
+      "concurrent_c4_pass": 8,
+      "concurrent_c4_total": 8,
+      "concurrent_c4_wall_s": 2.68,
+      "overall_pass": 12,
+      "overall_total": 13,
+      "server_errors": 0
+    },
+    "server_errors": 0
   }
 }

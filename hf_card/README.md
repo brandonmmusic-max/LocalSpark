@@ -87,7 +87,16 @@ Cold prefill matches full SM120 compute saturation with zero draft overhead, win
 | `eval_210 C=16` (`210/210 ok`) | `1,531.7 tok/s` | **`1,555.2 tok/s`** | **`+23.5` (`+1.53%`)** | **`71.0%`** vs `69.3%` (`+1.7 pp`) | **`70.4%`** vs `69.1%` |
 | `eval_210 C=60` (`210/210 ok`) | `2,673.6 tok/s` | **`2,691.7 tok/s`** | **`+18.1` (`+0.68%`)** | **`70.8%`** vs `70.0%` (`+0.8 pp`) | **`70.3%`** vs `69.4%` |
 
-### 4. SM120 Per-Graph Latency Parity & Lambda Labs 8x H100 Distillation
+### 4. Lossless Quality, Tool-Calling & Multimodal Production Qualification (`T=1.0`)
+
+Verified live against the signed `gb202` package on Hyperflare v0.7.7 (`0` server errors, `0` inference errors, `0` truncations):
+
+- **Back-to-back reasoning profiles (`C=30`, `T=1.0`):** `90/90` perfect — LAVD `30/30 EXACT` (`132.3 tok/s` mean req gen), Estonia `30/30 PASS` (`111.7 tok/s`), Hotel Lights `30/30 EXACT` (`100.6 tok/s`).
+- **Agentic tool-call & multi-turn suite (`C=30`):** `240/240 PASS` in `49.9s` (`30/30` tool calls across all tool round-trip, error-recovery, custom free-text, and parallel tool cases; `30/30` on streamed DeepSeek-V4.1 edge cases).
+- **BFCL v4 7-category suite at full concurrency (`C=60`, `T=1.0`):** **`82.59%` mean** (`0` inference errors, `414s` wall) vs Stock 1214's `81.59%` (`+1.00 pp`, beating Stock on `7/7` categories: `simple_python` `92.75%`, `multiple` `92.00%`, `parallel` `90.50%`, `parallel_multiple` `82.50%`, `live_simple` `80.23%`, `multi_turn_base` `71.00%`, `irrelevance` `69.17%`).
+- **Multimodal vision & OCR (`C=1` & `C=4`):** `8/8 PASS` concurrent `C=4` batch in `2.68s` (`12/13` overall, `0` server errors).
+
+### 5. SM120 Per-Graph Latency Parity & Lambda Labs 8x H100 Distillation
 
 ![SM120 Per-Graph Latency Parity](assets/latency_engineering.png)
 

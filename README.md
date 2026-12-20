@@ -93,7 +93,20 @@ Cold prefill throughput (`llm-inference-bench v0.9.2`, client wall / GPU prefill
 
 **Per-batch adaptive `alpha` ablation finding:** Helios v0.7.7 supports ascending `max_batch:alpha` schedules (`PolicyConfig::parse_adaptive_verification_alpha`). Testing `1:0.55,8:1.0,16:1.15,64:1.0` across all 25 cells confirmed that loosening `alpha` at `B=1` raises real-world held-out acceptance length sharply (`eval_60 C=1` `AL` `2.78 -> 3.065`, lifting `eval_60 C=1 cold` to `481.1 tok/s`, `eval_60 C=60` to `2,332.1 tok/s` `+70.4`, and `eval_210 C=60` to `2,698.9 tok/s` `+25.3`), while routing synthetic `llm-inference-bench` `C=1` rounds into heavier `b1_w6` trees (`+0.5 ms/graph`), yielding `11/25` wins overall versus **`16/25` wins for clean default `alpha=1.0`**. Default `--mtp-adaptive-verification` (`alpha=1.0`) is therefore the recommended all-around serving configuration and requires zero custom flags on stock Hyperflare v0.7.7.
 
-### 4. SM120 Per-Graph GPU Latency Parity & Kernel Engineering
+### 4. Lossless Quality, Tool-Calling & Multimodal Production Qualification (`T=1.0`)
+
+Verified live against the signed `gb202` package on Hyperflare v0.7.7 (`0` server errors, `0` inference errors, `0` truncations):
+
+| Suite | Concurrency | Result | Notes |
+| --- | --- | --- | --- |
+| LAVD Long-Context Reasoning (`30` trials) | `C=30` | **`30 / 30 EXACT`** | `0` fails, `0` truncations, `9,350` avg tok, `132.3 tok/s` mean req |
+| Estonia Reasoning (`30` trials) | `C=30` | **`30 / 30 PASS`** | `0` decoys, `728` avg tok, `111.7 tok/s` mean req (`7.4s` total) |
+| Hotel Lights Logic (`30` trials) | `C=30` | **`30 / 30 EXACT`** | `0` fails, `0` truncations, `7,676` avg tok, `100.6 tok/s` mean req |
+| Agentic Multi-Turn & Tool-Call (`8` cases) | `C=30` | **`240 / 240 PASS`** | `30/30` tool calls across all tool cases, `49.9s` wall, `0` failures |
+| BFCL v4 7-Category Full-Concurrency (`T=1.0`) | `C=60` | **`82.59%` mean** | Beats Stock 1214 (`81.59%`) on `7/7` categories (`+1.00 pp`), `0` errors, `414s` |
+| Multimodal Vision & OCR (`1024p`/`2048p`/`C=4`) | `C=1` & `C=4` | **`8/8` C=4 (`12/13`)** | `2.68s` for 8-image `C=4` batch, `0` server errors |
+
+### 5. SM120 Per-Graph GPU Latency Parity & Kernel Engineering
 
 ![SM120 Per-Graph Latency Parity](assets/latency_engineering.png)
 
